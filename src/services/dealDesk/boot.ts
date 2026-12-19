@@ -6,6 +6,7 @@
 import { getSocketIO } from '../../utils/socketEmitter';
 import { registerDealDeskNamespace } from '../../socket/dealDesk.socket';
 import { startDealDeskScheduler } from './scheduler';
+import { startDealersCloudPushWorker } from '../dealersCloud/dealPush/outbox';
 
 let booted = false;
 
@@ -33,4 +34,5 @@ export function bootDealDesk() {
     (timer as any).unref?.();
   }
   startDealDeskScheduler();
+  startDealersCloudPushWorker();
 }

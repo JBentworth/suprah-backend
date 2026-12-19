@@ -747,6 +747,12 @@ export const updateDeal = asyncHandler(async (req: Request, res: Response) => {
   emitDealChanged(fresh, 'edited');
   const duplicateStock = stockChanged ? await warnDuplicateStock(fresh) : undefined;
   queueAutoAdvance(fresh?._id);
+  try {
+    const { enqueueDealersCloudPush } = require('../services/dealersCloud/dealPush/hooks');
+    enqueueDealersCloudPush(fresh, 'update');
+  } catch (err) {
+    console.error('[deal-desk] DealersCloud push hook failed', err);
+  }
   ok(res, { deal: detailOf(fresh, duplicateStock) }, 'Deal updated');
 });
 
@@ -890,6 +896,12 @@ export const submitDeal = asyncHandler(async (req: Request, res: Response) => {
     );
   }
   queueAutoAdvance(updated?._id);
+  try {
+    const { enqueueDealersCloudPush } = require('../services/dealersCloud/dealPush/hooks');
+    enqueueDealersCloudPush(updated, 'submit');
+  } catch (err) {
+    console.error('[deal-desk] DealersCloud push hook failed', err);
+  }
   ok(res, { deal: detailOf(updated, duplicateStock) }, 'Deal submitted');
 });
 
@@ -1600,6 +1612,12 @@ export const selectLenderHandler = asyncHandler(async (req: Request, res: Respon
 
   const selected = { ...match, selectedAt: new Date(), selectedBy: { id: new Types.ObjectId(actor.id), name: actor.name }, note: body.note };
   const updated = await DealDeskDeal.findOneAndUpdate({ _id: deal._id }, { $set: { selectedLender: selected, lastActivityAt: new Date() } }, { new: true });
+  try {
+    const { enqueueDealersCloudPush } = require('../services/dealersCloud/dealPush/hooks');
+    enqueueDealersCloudPush(updated, 'update');
+  } catch (err) {
+    console.error('[deal-desk] DealersCloud push hook failed', err);
+  }
   await logEvent(deal, actor, 'lender_selected', { lender: match.name, rate: match.rate, term: match.term, payment: match.payment, fit: match.fit });
   await postSystemMessage(
     deal,

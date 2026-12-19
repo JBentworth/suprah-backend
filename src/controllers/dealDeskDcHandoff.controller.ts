@@ -50,6 +50,12 @@ export const requestDcHandoff = asyncHandler(async (req: Request, res: Response)
   const result = await saveDcHandoffRequest(deal, actor);
   const note = `DealersCloud entry requested by ${actor.name}`;
   await audit(result.deal, actor, 'dc_handoff_requested', note);
+  try {
+    const { enqueueDealersCloudPush } = require('../services/dealersCloud/dealPush/hooks');
+    enqueueDealersCloudPush(result.deal, 'handoff');
+  } catch (err) {
+    console.error('[deal-desk] DealersCloud push hook failed', err);
+  }
   ok(res, { dcHandoff: toDcHandoffDTO(result.deal.dcHandoff), entrySheet: result.entrySheet }, 'DealersCloud entry requested');
 });
 

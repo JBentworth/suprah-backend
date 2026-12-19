@@ -148,6 +148,12 @@ export async function transition(
   if (opts.systemMessage) await postSystemMessage(updated, opts.systemMessage);
 
   emitDealChanged(updated, opts.action || 'stage_changed');
+  try {
+    const { enqueueDealersCloudPush } = require('../dealersCloud/dealPush/hooks');
+    enqueueDealersCloudPush(updated, to === 'submitted' ? 'submit' : 'update');
+  } catch (err) {
+    console.error('[deal-desk] DealersCloud push hook failed', err);
+  }
   return updated;
 }
 

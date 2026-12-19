@@ -310,6 +310,8 @@ export interface IDealDeskDeal extends Document {
       dealId?: string;
       /** https link on dealerscloud.com or autodealerscloud.com. */
       dealUrl?: string;
+      /** Numeric DC customer id once a push has linked or created one. */
+      customerId?: string;
     };
   };
   /**
@@ -360,6 +362,37 @@ export interface IDealDeskDeal extends Document {
     fingerprint?: string;
     notifiedFingerprint?: string;
     options?: Record<string, unknown>[];
+  };
+  /**
+   * DealersCloud API push. Dry-run payloads are redacted. A failed push
+   * never blocks a Deal Desk action.
+   */
+  dcPush?: {
+    status?: 'pending' | 'dry_run' | 'pushed' | 'failed' | 'conflict' | 'needs_review';
+    reason?: string;
+    attempts?: number;
+    nextAttemptAt?: Date | null;
+    lastError?: string | null;
+    lastAttemptAt?: Date;
+    dcCustomerId?: number;
+    dcCoBuyerId?: number;
+    dcDealId?: number;
+    dcVehicleId?: number;
+    dcCreditApplicationId?: number;
+    matchDecision?: string;
+    customerDecision?: Record<string, unknown>;
+    coBuyerDecision?: Record<string, unknown> | null;
+    dealDecision?: Record<string, unknown>;
+    candidates?: Record<string, unknown>[];
+    conflicts?: Record<string, unknown>[];
+    payloads?: Record<string, unknown>;
+    unmapped?: string[];
+    steps?: Record<string, unknown>;
+    sentKeys?: string[];
+    lock?: { token?: string; until?: Date } | null;
+    heldByAllowlist?: boolean;
+    retryable?: boolean;
+    updatedAt?: Date;
   };
   lastActivityAt: Date;
   createdAt: Date;
@@ -712,6 +745,7 @@ const DealDeskDealSchema = new Schema<IDealDeskDeal>(
         leadType: { type: String, trim: true },
         dealId: { type: String, trim: true },
         dealUrl: { type: String, trim: true },
+        customerId: { type: String, trim: true },
       },
     },
     dcHandoff: {
@@ -777,6 +811,33 @@ const DealDeskDealSchema = new Schema<IDealDeskDeal>(
       notifiedFingerprint: String,
       options: { type: [Schema.Types.Mixed], default: undefined },
     },
+    dcPush: {
+      status: { type: String, enum: ['pending', 'dry_run', 'pushed', 'failed', 'conflict', 'needs_review'] },
+      reason: String,
+      attempts: Number,
+      nextAttemptAt: Date,
+      lastError: String,
+      lastAttemptAt: Date,
+      dcCustomerId: Number,
+      dcCoBuyerId: Number,
+      dcDealId: Number,
+      dcVehicleId: Number,
+      dcCreditApplicationId: Number,
+      matchDecision: String,
+      customerDecision: Schema.Types.Mixed,
+      coBuyerDecision: Schema.Types.Mixed,
+      dealDecision: Schema.Types.Mixed,
+      candidates: Schema.Types.Mixed,
+      conflicts: Schema.Types.Mixed,
+      payloads: Schema.Types.Mixed,
+      unmapped: [String],
+      steps: Schema.Types.Mixed,
+      sentKeys: [String],
+      lock: Schema.Types.Mixed,
+      heldByAllowlist: Boolean,
+      retryable: Boolean,
+      updatedAt: Date,
+    },
     lastActivityAt: { type: Date, default: Date.now },
   },
   { timestamps: true, collection: 'dealdesk_deals' },
@@ -807,6 +868,10 @@ DealDeskDealSchema.index(
     partialFilterExpression: { 'dcHandoff.status': { $type: 'string' } },
     name: 'deal_org_dc_handoff_status',
   },
+);
+DealDeskDealSchema.index(
+  { organizationId: 1, 'dcPush.status': 1, 'dcPush.updatedAt': -1 },
+  { name: 'deal_org_dc_push_status', partialFilterExpression: { 'dcPush.status': { $type: 'string' } } },
 );
 DealDeskDealSchema.index({ organizationId: 1, createdAt: -1 });
 // Case-insensitive stock checks use the stored uppercase key. Partial so empty stocks are not indexed.
