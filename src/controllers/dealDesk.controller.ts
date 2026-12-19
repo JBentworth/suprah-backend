@@ -14,6 +14,8 @@ import DealDeskDeal from '../models/DealDeskDeal.model';
 import {
   DealDeskEvent,
   DealDeskLender,
+  DealDeskLenderNote,
+  DealDeskLenderRule,
   DealDeskMessage,
   DealDeskSettings,
   nextDealNumber,
@@ -61,6 +63,8 @@ import { buildSummaryPdf } from '../services/dealDesk/summaryPdf';
 import { PARTNER_LENDERS } from '../services/dealDesk/partnerLenders';
 import { submitProblems } from '../services/dealDesk/submit';
 import { rankLenders } from '../services/dealDesk/lenderEngine';
+import { applyLenderEligibility, lenderEligibilityEnabled, mirrorFirstTimeBuyer, readDealFacts } from '../services/dealDesk/lenderEligibility';
+import { attachStoredEligibilityRules } from '../services/dealDesk/lenderRuleLookup';
 import { startAnalysis, recomputeNumbers } from '../services/dealDesk/pipeline';
 import { getQueueMetrics, MetricsRange } from '../services/dealDesk/metrics';
 import { toDealDetail, toDealSummary, toMessageDTO } from '../services/dealDesk/serialize';
@@ -166,6 +170,9 @@ const dealInputSchema = z.object({
       downPaymentMethod: z.enum(['cash', 'personal_check', 'cashiers_check', 'card']).optional(),
       priceComments: str(500),
       firstTimeBuyer: bool,
+      isFirstTimeBuyer: bool,
+      isIndirect: bool,
+      signingInPerson: bool,
       preApproval: z.object({ has: bool, where: str(120), amount: num, rate: num, term: num, ltv: num }).partial().optional(),
     })
     .partial()
@@ -183,6 +190,9 @@ const dealInputSchema = z.object({
       monthlyDebt: num,
       creditScore: num,
       creditScoreSource: z.enum(['self_reported', 'bureau', 'lender']).optional(),
+      isFirstTimeBuyer: bool,
+      creditHistoryMonths: num,
+      creditUnionMember: bool,
       ssn: str(20),
       consentGranted: bool,
     })
@@ -247,6 +257,7 @@ function buildDealSet(input: DealInput, req: Request): { set: Record<string, unk
       set[`${section}.${k}`] = v === '' ? undefined : v;
     }
   }
+  mirrorFirstTimeBuyer(set);
   const dep = (input as any).deposit;
   if (dep) {
     if (dep.amount !== undefined) set['deposit.amount'] = dep.amount === '' ? undefined : dep.amount;
@@ -588,8 +599,10 @@ const SECTION_LABEL: Record<string, string> = {
 const FIELD_LABEL: Record<string, string> = {
   salePrice: 'Selling price', docFee: 'Doc fee', taxRate: 'Tax rate', downPayment: 'Down payment', backendProducts: 'Products',
   desiredPayment: 'Desired payment', desiredTerm: 'Desired term', purchaseType: 'Deal type', downPaymentWhen: 'Down payment when',
-  downPaymentMethod: 'Paid by', priceComments: 'Price comments', firstTimeBuyer: 'First-time buyer', grossMonthlyIncome: 'Monthly income',
+  downPaymentMethod: 'Paid by', priceComments: 'Price comments', firstTimeBuyer: 'First-time buyer', isFirstTimeBuyer: 'First-time buyer',
+  isIndirect: 'Indirect deal', signingInPerson: 'Signing in person', grossMonthlyIncome: 'Monthly income',
   otherMonthlyIncome: 'Other income', employmentMonths: 'Time at job', residenceMonths: 'Time at address', housingPayment: 'Housing payment',
+  creditHistoryMonths: 'Credit history', creditUnionMember: 'Credit union member',
   monthlyDebt: 'Monthly debt', creditScore: 'Credit score', stockNumber: 'Stock #', vin: 'VIN', vtrNumber: 'VTR #', mileage: 'Mileage',
   allowance: 'Trade allowance', desiredValue: 'Desired trade value', payoff: 'Payoff', payoffPerDiem: 'Payoff per diem',
   payoffGoodThrough: 'Payoff good through', leadSource: 'Lead source', salesRepName: 'Sales rep', dealDate: 'Deal date',
@@ -1033,6 +1046,10 @@ const settingsSchema = z
     requireDocsToSubmit: z.boolean(),
     assignmentMode: z.enum(['manual', 'auto']),
     showLiveEstimate: z.boolean(),
+    dealershipState: z.string().trim().min(2).max(32),
+    lenderRuleApproverRoles: z.array(z.enum(['employee', 'manager', 'admin'])).max(3),
+    lenderRuleApproverIds: idList,
+    lenderRuleStaleDays: z.number().int().min(1).max(3650),
     widget: z
       .object({
         enabled: z.boolean(),
@@ -1181,6 +1198,8 @@ export const deleteLender = asyncHandler(async (req: Request, res: Response) => 
   assertAdmin(roles);
   const r = await DealDeskLender.deleteOne({ _id: String(req.params.lenderId), organizationId: actor.orgId });
   if (!r.deletedCount) throw new ApiError(404, 'Lender not found');
+  await DealDeskLenderRule.deleteMany({ organizationId: actor.orgId, lenderId: String(req.params.lenderId) });
+  await DealDeskLenderNote.deleteMany({ organizationId: actor.orgId, lenderId: String(req.params.lenderId) });
   guideCache.delete(actor.orgId);
   ok(res, null, 'Lender removed');
 });
@@ -1224,19 +1243,34 @@ const quoteSchema = z.object({
   income: num,
   monthlyDebt: num,
   housingPayment: num,
+  isFirstTimeBuyer: bool,
+  isIndirect: bool,
+  signingInPerson: bool,
+  state: str(40),
+  employer: str(120),
+  employmentMonths: num,
+  residenceMonths: num,
+  creditHistoryMonths: num,
+  creditUnionMember: bool,
 });
 
 async function activeLenders(orgId: string) {
   return (await DealDeskLender.find({ organizationId: new Types.ObjectId(orgId), active: true }).lean()) as any[];
 }
 
+const presentQuote = (m: { lenderId?: unknown; notes?: unknown }) => ({ ...m, lenderId: m.lenderId ? String(m.lenderId) : undefined, notes: undefined });
+
 /** Which lenders would take this deal right now — shown live while the deal is being entered. */
 export const quoteHandler = asyncHandler(async (req: Request, res: Response) => {
   const { actor, settings } = await contextFromRequest(req);
   const q = quoteSchema.parse(req.body || {});
   const amount = Math.max(0, q.amountFinanced || 0);
-  const lenders = (await activeLenders(actor.orgId)).filter((l) => Array.isArray(l.tiers) && l.tiers.length);
+  const lenders = await attachStoredEligibilityRules(
+    actor.orgId,
+    (await activeLenders(actor.orgId)).filter((l) => Array.isArray(l.tiers) && l.tiers.length),
+  );
   if (!amount || !lenders.length) return ok(res, { matches: [], fitCount: 0, total: lenders.length });
+  const ltv = q.bookValue && q.bookValue > 0 ? Math.round((amount / q.bookValue) * 1000) / 10 : undefined;
   const ranked = rankLenders(
     lenders,
     {
@@ -1245,7 +1279,7 @@ export const quoteHandler = asyncHandler(async (req: Request, res: Response) => 
       mileage: q.mileage,
       condition: q.condition,
       amountFinanced: amount,
-      ltv: q.bookValue && q.bookValue > 0 ? Math.round((amount / q.bookValue) * 1000) / 10 : undefined,
+      ltv,
       term: q.term || 72,
       income: q.income,
       monthlyDebt: q.monthlyDebt,
@@ -1253,12 +1287,44 @@ export const quoteHandler = asyncHandler(async (req: Request, res: Response) => 
     },
     settings.maxRateMarkup ?? 2,
   );
-  const fits = ranked.filter((m) => m.fit !== 'fail');
+  if (!lenderEligibilityEnabled()) {
+    const fits = ranked.filter((m) => m.fit !== 'fail');
+    return ok(res, {
+      matches: fits.slice(0, 6).map((m) => ({ ...m, lenderId: m.lenderId ? String(m.lenderId) : undefined, notes: undefined })),
+      fitCount: fits.length,
+      total: lenders.length,
+      topReasons: fits.length ? [] : [...new Set(ranked.flatMap((m) => m.reasons.slice(0, 1)))].slice(0, 4),
+    });
+  }
+  const facts = readDealFacts(
+    {
+      customer: { address: { state: q.state } },
+      fourSquare: { isFirstTimeBuyer: q.isFirstTimeBuyer, isIndirect: q.isIndirect, signingInPerson: q.signingInPerson, desiredTerm: q.term },
+      creditApp: {
+        employer: q.employer,
+        employmentMonths: q.employmentMonths,
+        residenceMonths: q.residenceMonths,
+        creditHistoryMonths: q.creditHistoryMonths,
+        creditUnionMember: q.creditUnionMember,
+        creditScore: q.score,
+      },
+      vehicle: { mileage: q.mileage, year: q.vehicleYear },
+    },
+    { ltv, term: q.term },
+  );
+  const split = applyLenderEligibility(ranked, lenders, facts, {
+    dealershipState: settings.dealershipState || 'UT',
+    staleDays: settings.lenderRuleStaleDays || 90,
+  });
+  const fits = split.kept.filter((m) => m.fit !== 'fail');
   ok(res, {
-    matches: fits.slice(0, 6).map((m) => ({ ...m, lenderId: m.lenderId ? String(m.lenderId) : undefined, notes: undefined })),
+    matches: fits.slice(0, 6).map(presentQuote),
     fitCount: fits.length,
     total: lenders.length,
-    topReasons: fits.length ? [] : [...new Set(ranked.flatMap((m) => m.reasons.slice(0, 1)))].slice(0, 4),
+    doesntQualify: split.doesntQualify.map(presentQuote),
+    topReasons: fits.length
+      ? []
+      : [...new Set([...split.kept.flatMap((m) => m.reasons.slice(0, 1)), ...split.doesntQualify.flatMap((m) => (m.eligibility?.reasons || []).slice(0, 1))])].slice(0, 4),
   });
 });
 
@@ -1348,9 +1414,10 @@ export const selectLenderHandler = asyncHandler(async (req: Request, res: Respon
   }
 
   const plain: any = deal.toObject();
-  const match = (plain.lenderMatches || []).find(
-    (m: any) => (body.lenderId && m.lenderId && String(m.lenderId) === body.lenderId) || (!body.lenderId && body.name && m.name === body.name),
-  );
+  const sameLender = (m: any) => (body.lenderId && m.lenderId && String(m.lenderId) === body.lenderId) || (!body.lenderId && body.name && m.name === body.name);
+  const blocked = (plain.doesntQualify || []).find(sameLender);
+  if (blocked) throw new ApiError(409, `${blocked.name} doesn't qualify for this deal. ${blocked.eligibility?.reasons?.[0] || ''}`.trim());
+  const match = (plain.lenderMatches || []).find(sameLender);
   if (!match) throw new ApiError(404, 'That lender isn’t in this deal’s matches. Re-run the numbers and try again.');
   if (match.fit === 'fail' && !roles.isManager) throw new ApiError(400, `${match.name} doesn’t fit this deal as structured (${(match.reasons || [])[0] || 'see reasons'}). A manager can still choose it.`);
 

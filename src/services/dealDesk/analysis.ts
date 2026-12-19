@@ -17,6 +17,14 @@ import {
 import { REQUIRED_DOCUMENTS, RULES_VERSION } from './constants';
 import { matchLender } from './lenderEngine';
 import type { LenderProgram } from './lenderTypes';
+import {
+  applyLenderEligibility,
+  lenderEligibilityEnabled,
+  readDealFacts,
+  type LenderEligibility,
+  type LenderEligibilityRule,
+} from './lenderEligibility';
+import type { AppliedLenderRule } from './lenderRuleGovernance';
 
 export interface LenderInput {
   _id?: unknown;
@@ -35,6 +43,10 @@ export interface LenderInput {
   rateTiers?: { minScore: number; rate: number }[];
   /** Rate-sheet program fields — when `tiers` is set the sheet engine prices it. */
   tiers?: LenderProgram['tiers'];
+  /** Org-saved eligibility rule. Ignored unless lender rules are on. */
+  eligibilityRule?: LenderEligibilityRule | null;
+  /** Finance-manager notes copied onto each match when rules are on. */
+  fmNotes?: LenderMatch['fmNotes'];
   [k: string]: unknown;
 }
 
@@ -76,6 +88,12 @@ export interface LenderMatch {
   processingFee?: number;
   estimateOnly?: boolean;
   notes?: string[];
+  /** Present only when DEAL_BUILDER_LENDER_RULES is on. */
+  eligibility?: LenderEligibility;
+  /** The in-force rule used for this lender, including source and last verification. */
+  appliedRules?: AppliedLenderRule[];
+  /** Finance-manager notes. Present only when lender rules are on. */
+  fmNotes?: { id?: string; author?: { id?: string; name?: string }; authorName?: string; text: string; createdAt?: Date | string; tags?: string[] }[];
 }
 
 export interface AnalysisResult {
@@ -94,6 +112,12 @@ export interface AnalysisResult {
   readiness: number;
   flags: Flag[];
   lenderMatches: LenderMatch[];
+  /**
+   * Lenders removed from the ranking because they hard-fail an eligibility
+   * rule. The Deal Builder UI labels this group "Doesn't qualify".
+   * Omitted when lender rules are off.
+   */
+  doesntQualify?: LenderMatch[];
 }
 
 export interface AnalysisOptions {
@@ -101,6 +125,15 @@ export interface AnalysisOptions {
   defaultDocFee?: number;
   maxRateMarkup?: number;
   now?: Date;
+  /**
+   * Override DEAL_BUILDER_LENDER_RULES. Omit to follow the environment.
+   * `false` keeps the historical ranking even if the flag is on.
+   */
+  lenderRules?: boolean;
+  /** Home state for out-of-state rules. Defaults to Utah. */
+  dealershipState?: string;
+  /** Days since lastVerifiedAt before a rule is flagged stale. Default 90. */
+  staleDays?: number;
 }
 
 const has = (v: unknown) => v !== undefined && v !== null && v !== '' && !(typeof v === 'number' && Number.isNaN(v));
@@ -153,7 +186,7 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
     housingPayment: has(ca.housingPayment) ? Number(ca.housingPayment) : 0,
     now,
   };
-  const matches: LenderMatch[] = lenders
+  let matches: LenderMatch[] = lenders
     .filter((l) => l.active !== false)
     .map((l): LenderMatch => {
       if (Array.isArray(l.tiers) && l.tiers.length) {
@@ -223,16 +256,20 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
         pti: lPti,
         reasons: [...fails, ...reasons],
       };
-    })
-    .sort((a, b) => {
-      if ((a.fit === 'fail') !== (b.fit === 'fail')) return a.fit === 'fail' ? 1 : -1;
-      // "as low as" programs (CPS, GLS) after lenders with exact sheet pricing
-      if (!!a.estimateOnly !== !!b.estimateOnly) return a.estimateOnly ? 1 : -1;
-      const ra = a.rate ?? 99;
-      const rb = b.rate ?? 99;
-      if (ra !== rb) return ra - rb;
-      return b.score - a.score;
     });
+
+  const useLenderRules = opts.lenderRules ?? lenderEligibilityEnabled();
+  let doesntQualify: LenderMatch[] | undefined;
+  if (useLenderRules) {
+    const facts = readDealFacts(deal, {
+      ltv: ltvVal,
+      term: has(fs.desiredTerm) ? Number(fs.desiredTerm) : undefined,
+    });
+    const split = applyLenderEligibility(matches, lenders, facts, { dealershipState: opts.dealershipState, now, staleDays: opts.staleDays });
+    matches = split.kept;
+    doesntQualify = split.doesntQualify;
+  }
+  sortLenderMatches(matches, useLenderRules);
 
   const best = matches.find((m) => m.fit !== 'fail');
   const estRate = best?.rate ?? rateForScore(score);
@@ -261,8 +298,17 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
   for (const kind of REQUIRED_DOCUMENTS) {
     if (!docKinds.has(kind)) flags.push({ level: 'warn', code: `missing_${kind}`, message: `Missing document: ${kind.replace(/_/g, ' ')}` });
   }
-  if (lenders.length && !best) flags.push({ level: 'warn', code: 'no_lender', message: 'No lender in the matrix fits this deal as structured' });
-  if (fs.firstTimeBuyer) flags.push({ level: 'info', code: 'first_time_buyer', message: 'First-time buyer — collect paystubs (some lenders pay no flat)' });
+  if (lenders.length && !best) {
+    flags.push({
+      level: 'warn',
+      code: 'no_lender',
+      message: doesntQualify?.length
+        ? 'No lender in the matrix qualifies for this deal as structured'
+        : 'No lender in the matrix fits this deal as structured',
+    });
+  }
+  if (fs.firstTimeBuyer || fs.isFirstTimeBuyer || ca.isFirstTimeBuyer)
+    flags.push({ level: 'info', code: 'first_time_buyer', message: 'First-time buyer — collect paystubs (some lenders pay no flat)' });
   if (fs.downPaymentMethod === 'card' && has(fs.downPayment) && fs.downPayment > 0)
     flags.push({ level: 'info', code: 'card_fee', message: `Card down payment — 4% fee ≈ $${Math.round(fs.downPayment * 0.04).toLocaleString()}` });
   if (fs.purchaseType === 'cash') flags.push({ level: 'info', code: 'cash_deal', message: 'Marked as a cash deal — lender matches shown for reference' });
@@ -288,7 +334,29 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
     readiness,
     flags,
     lenderMatches: matches,
+    ...(doesntQualify ? { doesntQualify } : {}),
   };
+}
+
+/**
+ * Fits first, then lowest rate, then rate-sheet fails.
+ * Ranking adjustments apply only while lender rules are on, and only among
+ * lenders that were not removed for a hard fail.
+ */
+function sortLenderMatches(matches: LenderMatch[], useAdjustments = false): LenderMatch[] {
+  return matches.sort((a, b) => {
+    if ((a.fit === 'fail') !== (b.fit === 'fail')) return a.fit === 'fail' ? 1 : -1;
+    // "as low as" programs (CPS, GLS) after lenders with exact sheet pricing
+    if (!!a.estimateOnly !== !!b.estimateOnly) return a.estimateOnly ? 1 : -1;
+    if (useAdjustments) {
+      const adj = (b.eligibility?.rankingAdjustment || 0) - (a.eligibility?.rankingAdjustment || 0);
+      if (adj) return adj;
+    }
+    const ra = a.rate ?? 99;
+    const rb = b.rate ?? 99;
+    if (ra !== rb) return ra - rb;
+    return b.score - a.score;
+  });
 }
 
 export function hasBlockingFlags(flags?: Flag[]): boolean {
