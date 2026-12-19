@@ -1,5 +1,6 @@
 import mongoose, { Schema, Document, Types } from 'mongoose';
 import { DEAL_STAGES, DEAL_SOURCES, DOCUMENT_KINDS, DealStage, DealSource, DealDocumentKind } from '../services/dealDesk/constants';
+import { applyVehicleStockKey } from '../services/dealDesk/duplicateStock';
 
 export interface IDealPersonRef {
   id?: Types.ObjectId;
@@ -128,6 +129,8 @@ export interface IDealDeskDeal extends Document {
   vehicle: {
     vin?: string;
     stockNumber?: string;
+    /** Uppercase trimmed stock number. Internal lookup key, never sent to clients. */
+    stockKey?: string;
     year?: number;
     make?: string;
     model?: string;
@@ -380,6 +383,7 @@ const DealDeskDealSchema = new Schema<IDealDeskDeal>(
     vehicle: {
       vin: { type: String, trim: true, uppercase: true },
       stockNumber: { type: String, trim: true },
+      stockKey: { type: String, select: false },
       year: Number,
       make: String,
       model: String,
@@ -519,12 +523,21 @@ const DealDeskDealSchema = new Schema<IDealDeskDeal>(
   { timestamps: true, collection: 'dealdesk_deals' },
 );
 
+DealDeskDealSchema.pre('save', function syncStockKey() {
+  applyVehicleStockKey(this as any);
+});
+
 DealDeskDealSchema.index({ organizationId: 1, dealNumber: 1 }, { unique: true });
 DealDeskDealSchema.index({ organizationId: 1, stage: 1, stageEnteredAt: 1 });
 DealDeskDealSchema.index({ organizationId: 1, 'dead.at': -1 });
 DealDeskDealSchema.index({ organizationId: 1, 'salesperson.id': 1, createdAt: -1 });
 DealDeskDealSchema.index({ stage: 1, 'offer.expiresAt': 1 });
 DealDeskDealSchema.index({ organizationId: 1, createdAt: -1 });
+// Case-insensitive stock checks use the stored uppercase key. Partial so empty stocks are not indexed.
+DealDeskDealSchema.index(
+  { organizationId: 1, 'vehicle.stockKey': 1 },
+  { name: 'org_vehicle_stockKey', partialFilterExpression: { 'vehicle.stockKey': { $gt: '' } } },
+);
 
 export default (mongoose.models.DealDeskDeal as mongoose.Model<IDealDeskDeal>) ||
   mongoose.model<IDealDeskDeal>('DealDeskDeal', DealDeskDealSchema);
