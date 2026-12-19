@@ -59,6 +59,7 @@ const TYPE_CATEGORY_MAP: Record<string, NotificationCategory> = {
   appointment_reschedule_preference_received: 'appointments',
 
   new_lead: 'crm', lead_assigned: 'crm', lead_status_changed: 'crm', lead_new_inquiry: 'crm', lead_inquiry_review: 'crm', crm_message: 'crm',
+  deal_desk_mention: 'crm',
   crm_task_assigned: 'crm', crm_task_due: 'crm', crm_biometric: 'crm', crm_timeproof: 'crm',
   reminder: 'crm', location_share_requested: 'crm',
   aftermarket_inquiry: 'crm', aftermarket_invoice: 'crm', aftermarket_order: 'crm',
@@ -74,6 +75,7 @@ const TYPE_CATEGORY_MAP: Record<string, NotificationCategory> = {
   lead_split_deal: 'crm',
   automation_alert: 'crm',
   suprah_meet_invited: 'crm', suprah_meet_reminder: 'crm', suprah_meet_live: 'crm',
+  deal_desk_ready: 'crm', deal_desk_options: 'crm',
 
   feed_mention_post: 'feeds', feed_mention_comment: 'feeds', feed_comment_on_post: 'feeds', feed_announcement: 'feeds',
 
@@ -372,6 +374,7 @@ const createNotification = async (params: CreateNotificationParams) => {
       lead_new_inquiry: metadata?.route || '/crm/leads',
       lead_inquiry_review: metadata?.route || '/crm/leads?review=1',
       crm_message: metadata?.route || '/crm/supra-space',
+      deal_desk_mention: metadata?.route || '/crm/deal-desk',
       crm_task_assigned: metadata?.route || '/crm/leads',
       crm_task_due: metadata?.route || '/crm/leads',
       crm_biometric: metadata?.route || '/crm/biometrics',

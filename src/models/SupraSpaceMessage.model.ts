@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { queueAgentWebhookForMessage } from '../services/supraspaceAgentWebhook.service';
 
 
 export interface ISupraSpaceAttachment {
@@ -248,6 +249,25 @@ SupraSpaceMessageSchema.index(
     },
   },
 );
+
+SupraSpaceMessageSchema.pre('save', function (next) {
+  const locals = this.$locals as Record<string, unknown>;
+  locals.agentWebhookWasNew = this.isNew;
+  locals.agentWebhookRelease = !this.isNew
+    && this.isModified('scheduledStatus')
+    && this.scheduledStatus === 'sent';
+  next();
+});
+
+SupraSpaceMessageSchema.post('save', function (doc) {
+  try {
+    const locals = this.$locals as Record<string, unknown>;
+    if (!locals.agentWebhookWasNew && !locals.agentWebhookRelease) return;
+    queueAgentWebhookForMessage(doc);
+  } catch {
+    // Saving the message must not fail because webhook queueing failed.
+  }
+});
 
 
 const SupraSpaceMessage = mongoose.model<ISupraSpaceMessage>(

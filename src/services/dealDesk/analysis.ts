@@ -14,9 +14,11 @@ import {
   round2,
   totalMonthlyIncome,
 } from './calc';
-import { REQUIRED_DOCUMENTS, RULES_VERSION } from './constants';
+import { requiredDocsFor, RULES_VERSION } from './constants';
+import { dealBuilderRankingV2Enabled, isPurchaseContract, multiTradeEnabled } from './flags';
 import { matchLender } from './lenderEngine';
 import type { LenderProgram } from './lenderTypes';
+import { tradeTotals } from './trades';
 import {
   applyLenderEligibility,
   lenderEligibilityEnabled,
@@ -25,6 +27,13 @@ import {
   type LenderEligibilityRule,
 } from './lenderEligibility';
 import type { AppliedLenderRule } from './lenderRuleGovernance';
+import {
+  applyDealBuilderRanking,
+  backendTargetFromEnv,
+  structuralDealWarnings,
+  type DealWarning,
+  type RankingFactor,
+} from './rankingV2';
 
 export interface LenderInput {
   _id?: unknown;
@@ -83,6 +92,18 @@ export interface LenderMatch {
   baseRate?: number;
   rateSteps?: { label: string; value: number }[];
   maxLtv?: number;
+  /** This deal's LTV. Null when book value is missing — never 0. */
+  ltv?: number | null;
+  /** Lender DTI cap. Null when the sheet and the rule do not document one. */
+  maxDti?: number | null;
+  /** Dollars of advance left for backend products. Null when LTV cannot be priced. */
+  backendHeadroom?: number | null;
+  hasBackendRoom?: boolean;
+  /** In-memory sort marker. Not stored. */
+  rankingVersion?: 2;
+  rankingRoomMode?: boolean;
+  backendTarget?: number;
+  rankingExplain?: RankingFactor[];
   flat?: number;
   flatPct?: number;
   processingFee?: number;
@@ -118,6 +139,12 @@ export interface AnalysisResult {
    * Omitted when lender rules are off.
    */
   doesntQualify?: LenderMatch[];
+  /** Book value, unknown DTI, and lenders with no documented DTI cap. Present when ranking v2 is on. */
+  warnings?: DealWarning[];
+  /** Package room the ranker tried to protect, in dollars. */
+  backendTarget?: number;
+  /** Amount financed with backend products removed. */
+  amountFinancedBeforeBackend?: number;
 }
 
 export interface AnalysisOptions {
@@ -130,6 +157,13 @@ export interface AnalysisOptions {
    * `false` keeps the historical ranking even if the flag is on.
    */
   lenderRules?: boolean;
+  /**
+   * Override DEAL_BUILDER_RANKING_V2. Omit to follow the environment.
+   * `false` keeps rate-then-score ranking and the previous payload.
+   */
+  rankingV2?: boolean;
+  /** Override DEAL_BUILDER_BACKEND_TARGET for this run. */
+  backendTarget?: number;
   /** Home state for out-of-state rules. Defaults to Utah. */
   dealershipState?: string;
   /** Days since lastVerifiedAt before a rule is flagged stale. Default 90. */
@@ -148,6 +182,12 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
   const markup = opts.maxRateMarkup ?? 2;
 
   const salePrice = has(fs.salePrice) ? fs.salePrice : v.price;
+  // Flag off: the single tradeIn, and only when it is marked present.
+  // Flag on: the sum of every trade (legacy tradeIn is one trade when no array is stored).
+  const multi = multiTradeEnabled();
+  const totals = multi ? tradeTotals(deal) : null;
+  const purchaseContract = isPurchaseContract(deal);
+  const cash = fs.purchaseType === 'cash';
   const structure = computeStructure({
     salePrice,
     docFee: has(fs.docFee) ? fs.docFee : opts.defaultDocFee,
@@ -155,8 +195,8 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
     taxRate: has(fs.taxRate) ? fs.taxRate : opts.defaultTaxRate,
     downPayment: fs.downPayment,
     backendProducts: fs.backendProducts,
-    tradeAllowance: t.present ? t.allowance : 0,
-    tradePayoff: t.present ? t.payoff : 0,
+    tradeAllowance: totals ? totals.allowance : t.present ? t.allowance : 0,
+    tradePayoff: totals ? totals.payoff : t.present ? t.payoff : 0,
   });
 
   const bookValue = has(v.bookValue) && v.bookValue > 0 ? v.bookValue : undefined;
@@ -171,8 +211,47 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
     housingPayment: ca.housingPayment,
   };
   const vehicleAge = has(v.year) ? now.getFullYear() - Number(v.year) : undefined;
+  const backendProducts = has(fs.backendProducts) ? Math.max(0, Number(fs.backendProducts)) : 0;
+  const amountBeforeBackend = round2(Math.max(0, structure.amountFinanced - backendProducts));
+  const debtKnown = has(ca.monthlyDebt) || has(ca.housingPayment);
+  const dtiInputsKnown = totalMonthlyIncome(income) > 0 && debtKnown;
+  const rankingV2 = opts.rankingV2 ?? dealBuilderRankingV2Enabled();
+  let rankingWarnings: DealWarning[] | undefined;
+  let backendTarget: number | undefined;
 
   /* ── lender matching ── */
+  let matches: LenderMatch[];
+  let best: LenderMatch | undefined;
+  let doesntQualify: LenderMatch[] | undefined;
+  let estRate: number | undefined;
+  let estTerm: number | undefined;
+  let estPayment: number | undefined;
+  let dtiVal: number | undefined;
+  let ptiVal: number | undefined;
+
+  if (purchaseContract) {
+    // The contract terms are what the desk recorded. There is no lender matrix.
+    matches = [];
+    best = undefined;
+    estRate = has(fs.rate) ? round2(Number(fs.rate)) : undefined;
+    estTerm = has(fs.term) && Number(fs.term) >= 1 ? Math.round(Number(fs.term)) : undefined;
+    estPayment = has(fs.monthlyPayment) && Number(fs.monthlyPayment) > 0 ? round2(Number(fs.monthlyPayment)) : undefined;
+    dtiVal = estPayment != null && (!rankingV2 || dtiInputsKnown) ? calcDti(income, estPayment) : undefined;
+    ptiVal = estPayment != null ? calcPti(income, estPayment) : undefined;
+    if (rankingV2) {
+      rankingWarnings = structuralDealWarnings({ bookKnown: !!bookValue, dtiInputsKnown });
+      backendTarget = opts.backendTarget ?? backendTargetFromEnv();
+    }
+  } else if (cash) {
+    // Cash is not a loan. Lender matches and credit ratios are not blocking.
+    matches = [];
+    best = undefined;
+    estRate = undefined;
+    estTerm = undefined;
+    estPayment = undefined;
+    dtiVal = undefined;
+    ptiVal = undefined;
+  } else {
   const sheetInput = {
     score,
     vehicleYear: has(v.year) ? Number(v.year) : undefined,
@@ -186,9 +265,28 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
     housingPayment: has(ca.housingPayment) ? Number(ca.housingPayment) : 0,
     now,
   };
-  let matches: LenderMatch[] = lenders
+  const asText = (value: unknown) => (typeof value === 'string' ? value.trim() : value == null ? '' : String(value).trim());
+  const buyerState = asText((deal as { customer?: { address?: { state?: string } } }).customer?.address?.state).toUpperCase();
+  const outsideStates = (lender: LenderInput): string | null => {
+    const states = Array.isArray(lender.states) ? lender.states.map((s) => asText(s).toUpperCase()).filter(Boolean) : [];
+    if (!states.length || !buyerState || states.includes(buyerState)) return null;
+    return states.length === 1 ? `${states[0]} only` : `Only lends in ${states.join(', ')}`;
+  };
+  matches = lenders
     .filter((l) => l.active !== false)
     .map((l): LenderMatch => {
+      const stateReason = outsideStates(l);
+      if (stateReason) {
+        return {
+          lenderId: l._id,
+          partnerKey: typeof l.partnerKey === 'string' ? l.partnerKey : undefined,
+          name: l.name,
+          type: typeof l.type === 'string' ? l.type : undefined,
+          fit: 'fail',
+          score: 0,
+          reasons: [stateReason],
+        };
+      }
       if (Array.isArray(l.tiers) && l.tiers.length) {
         const m = matchLender(l as unknown as LenderProgram & { _id?: unknown }, sheetInput, markup);
         return { ...m, lenderId: l._id };
@@ -259,7 +357,6 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
     });
 
   const useLenderRules = opts.lenderRules ?? lenderEligibilityEnabled();
-  let doesntQualify: LenderMatch[] | undefined;
   if (useLenderRules) {
     const facts = readDealFacts(deal, {
       ltv: ltvVal,
@@ -269,25 +366,50 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
     matches = split.kept;
     doesntQualify = split.doesntQualify;
   }
-  sortLenderMatches(matches, useLenderRules);
+  if (rankingV2) {
+    const applied = applyDealBuilderRanking({
+      matches,
+      doesntQualify,
+      lenders,
+      bookValue,
+      dealLtv: ltvVal ?? null,
+      amountBeforeBackend,
+      dtiInputsKnown,
+      useLenderRules,
+      target: opts.backendTarget,
+    });
+    matches = applied.matches;
+    doesntQualify = useLenderRules || applied.doesntQualify.length ? applied.doesntQualify : undefined;
+    rankingWarnings = applied.warnings;
+    backendTarget = applied.backendTarget;
+  } else {
+    sortLenderMatches(matches, useLenderRules);
+  }
 
-  const best = matches.find((m) => m.fit !== 'fail');
-  const estRate = best?.rate ?? rateForScore(score);
-  const estTerm = best?.term ?? desiredTerm;
-  const estPayment = estRate != null ? monthlyPayment(structure.amountFinanced, estRate, estTerm) : undefined;
-  const dtiVal = estPayment != null ? calcDti(income, estPayment) : undefined;
-  const ptiVal = estPayment != null ? calcPti(income, estPayment) : undefined;
+  best = matches.find((m) => m.fit !== 'fail');
+  estRate = best?.rate ?? rateForScore(score);
+  estTerm = best?.term ?? desiredTerm;
+  estPayment = estRate != null ? monthlyPayment(structure.amountFinanced, estRate, estTerm) : undefined;
+  dtiVal = estPayment != null && (!rankingV2 || dtiInputsKnown) ? calcDti(income, estPayment) : undefined;
+  ptiVal = estPayment != null ? calcPti(income, estPayment) : undefined;
+  }
 
   /* ── flags ── */
   const flags: Flag[] = [];
   const docKinds = new Set((deal.documents || []).map((d) => d.kind));
 
-  if (!ca.consent?.granted) flags.push({ level: 'block', code: 'no_consent', message: 'Credit authorization not captured' });
+  if (!purchaseContract && !cash && !ca.consent?.granted) flags.push({ level: 'block', code: 'no_consent', message: 'Credit authorization not captured' });
   if (!has(salePrice) || !(salePrice > 0)) flags.push({ level: 'block', code: 'no_price', message: 'Sale price missing' });
-  if (totalMonthlyIncome(income) <= 0) flags.push({ level: 'block', code: 'no_income', message: 'Gross monthly income missing' });
-  if (!bookValue) flags.push({ level: 'warn', code: 'no_book', message: 'Book value missing — LTV cannot be calculated' });
-  if (score == null) flags.push({ level: 'warn', code: 'no_score', message: 'Credit score missing' });
-  else if (ca.creditScoreSource !== 'bureau') flags.push({ level: 'info', code: 'score_unverified', message: 'Credit score is self-reported, not from a bureau pull' });
+  if (!cash && totalMonthlyIncome(income) <= 0) flags.push({ level: 'block', code: 'no_income', message: 'Gross monthly income missing' });
+  if (!cash && !rankingV2 && !bookValue) flags.push({ level: 'warn', code: 'no_book', message: 'Book value missing — LTV cannot be calculated' });
+  if (!cash) {
+    for (const warning of rankingWarnings || []) {
+      if (warning.code === 'book_value_missing' || warning.code === 'dti_unknown') flags.push({ level: 'warn', code: warning.code, message: warning.message });
+      else if (warning.code === 'dti_cap_unknown') flags.push({ level: 'info', code: warning.code, message: 'Some suggested lenders have no DTI cap on file, so DTI was not used to block them' });
+    }
+  }
+  if (!purchaseContract && !cash && score == null) flags.push({ level: 'warn', code: 'no_score', message: 'Credit score missing' });
+  else if (!purchaseContract && !cash && ca.creditScoreSource !== 'bureau') flags.push({ level: 'info', code: 'score_unverified', message: 'Credit score is self-reported, not from a bureau pull' });
   if (ltvVal != null && ltvVal > 130) flags.push({ level: 'warn', code: 'ltv_high', message: `LTV ${ltvVal}% is high for most lenders` });
   if (dtiVal != null && dtiVal > 50) flags.push({ level: 'warn', code: 'dti_high', message: `DTI ${dtiVal}% is above 50%` });
   if (ptiVal != null && ptiVal > 20) flags.push({ level: 'warn', code: 'pti_high', message: `PTI ${ptiVal}% is above 20%` });
@@ -295,10 +417,10 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
   if (has(ca.employmentMonths) && ca.employmentMonths < 6) flags.push({ level: 'info', code: 'short_job', message: 'Less than 6 months at current job' });
   if (has(ca.residenceMonths) && ca.residenceMonths < 6) flags.push({ level: 'info', code: 'short_residence', message: 'Less than 6 months at current address' });
   if (!docKinds.has('proof_income')) flags.push({ level: 'info', code: 'income_unverified', message: 'No proof of income uploaded' });
-  for (const kind of REQUIRED_DOCUMENTS) {
+  for (const kind of requiredDocsFor(deal)) {
     if (!docKinds.has(kind)) flags.push({ level: 'warn', code: `missing_${kind}`, message: `Missing document: ${kind.replace(/_/g, ' ')}` });
   }
-  if (lenders.length && !best) {
+  if (!purchaseContract && !cash && lenders.length && !best) {
     flags.push({
       level: 'warn',
       code: 'no_lender',
@@ -307,11 +429,18 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
         : 'No lender in the matrix fits this deal as structured',
     });
   }
+  if (purchaseContract) {
+    flags.push({ level: 'info', code: 'purchase_contract', message: 'In-house purchase contract — rate, term, and payment are the contract, not a lender match' });
+    if (!has(fs.rate) || Number(fs.rate) < 0) flags.push({ level: 'warn', code: 'no_rate', message: 'Contract rate missing' });
+    if (!has(fs.term) || Number(fs.term) < 1) flags.push({ level: 'warn', code: 'no_term', message: 'Contract term missing' });
+    if (!has(fs.monthlyPayment) || !(Number(fs.monthlyPayment) > 0)) flags.push({ level: 'warn', code: 'no_payment', message: 'Contract monthly payment missing' });
+  }
   if (fs.firstTimeBuyer || fs.isFirstTimeBuyer || ca.isFirstTimeBuyer)
     flags.push({ level: 'info', code: 'first_time_buyer', message: 'First-time buyer — collect paystubs (some lenders pay no flat)' });
   if (fs.downPaymentMethod === 'card' && has(fs.downPayment) && fs.downPayment > 0)
     flags.push({ level: 'info', code: 'card_fee', message: `Card down payment — 4% fee ≈ $${Math.round(fs.downPayment * 0.04).toLocaleString()}` });
   if (fs.purchaseType === 'cash') flags.push({ level: 'info', code: 'cash_deal', message: 'Marked as a cash deal — lender matches shown for reference' });
+  if ((deal as { worksheet?: { outOfState?: boolean } }).worksheet?.outOfState) flags.push({ level: 'info', code: 'out_of_state', message: 'Buyer is out of state' });
   if (has(fs.desiredPayment) && estPayment != null && estPayment > Number(fs.desiredPayment) * 1.1)
     flags.push({ level: 'info', code: 'over_target', message: `Estimated payment $${Math.round(estPayment)} is over the customer's $${fs.desiredPayment} target` });
 
@@ -335,6 +464,13 @@ export function analyzeDeal(deal: DealInput, lenders: LenderInput[], opts: Analy
     flags,
     lenderMatches: matches,
     ...(doesntQualify ? { doesntQualify } : {}),
+    ...(rankingV2
+      ? {
+          warnings: rankingWarnings || [],
+          backendTarget: backendTarget ?? backendTargetFromEnv(),
+          amountFinancedBeforeBackend: amountBeforeBackend,
+        }
+      : {}),
   };
 }
 

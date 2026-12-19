@@ -4,22 +4,27 @@
  *   every 15s  place deals waiting in ready_for_fi with an available FM
  *   every 30s  SLA breach alerts (a deal turning red in its stage)
  *   every 60s  rescue deals stuck in "AI processing" (server restarted mid-run, AI hung)
+ *   every 10m  auto-advance deals that are ready for the next stage
  *
  * Safe with several API instances: every write is an atomic conditional
  * update, so two instances can never expire or offer the same deal twice.
  */
 import { Types } from 'mongoose';
 import DealDeskDeal from '../../models/DealDeskDeal.model';
-import { OPEN_STAGES, STAGE_LABELS, DealStage } from './constants';
+import { AUTO_ADVANCE_SWEEP_MS, OPEN_STAGES, STAGE_LABELS, DealStage } from './constants';
 import { expireOffer, offerNext } from './assignment';
 import { getSettings, slaFor } from './access';
 import { slaStatus, postSystemMessage, transition } from './queue';
 import { emitToStaff, emitToUser } from './realtime';
 import { toDealSummary } from './serialize';
 import { isAnalysisRunning } from './pipeline';
+import { customerStatusAutoTextEnabled, customerStatusEnabled } from './flags';
+import { isWithinSendingHours } from '../../utils/sendingWindow';
 
 let started = false;
-const busy = { expire: false, waiting: false, sla: false, stuck: false };
+const busy = { expire: false, waiting: false, sla: false, stuck: false, advance: false, statusText: false, sold: false };
+
+export { AUTO_ADVANCE_SWEEP_MS };
 
 /** The Deal Builder normally finishes in well under a minute. */
 export const STUCK_PROCESSING_MS = 6 * 60_000;
@@ -76,6 +81,16 @@ export async function stuckProcessingTick() {
   }
 }
 
+async function advanceTick() {
+  const { autoAdvanceSweep } = await import('./autoAdvance');
+  await autoAdvanceSweep();
+}
+
+async function soldTick() {
+  const { sweepVehicleSold } = await import('./vehicleSoldGuard');
+  await sweepVehicleSold();
+}
+
 async function slaTick() {
   const open = await DealDeskDeal.find({ stage: { $in: OPEN_STAGES.filter((s) => s !== 'offered') }, 'dead.at': null })
     .select('_id organizationId stage stageEnteredAt slaNotifiedStage dealNumber customer vehicle salesperson reviewer financeManager offer analysis offerAttempts escalatedAt documents timestamps createdAt updatedAt lastActivityAt source')
@@ -100,6 +115,13 @@ async function slaTick() {
   }
 }
 
+async function customerStatusTextTick() {
+  if (!customerStatusEnabled() || !customerStatusAutoTextEnabled()) return;
+  if (!isWithinSendingHours()) return;
+  const mod = await import('./customerStatusAutoText');
+  await mod.flushPendingCustomerStatusTexts();
+}
+
 export function startDealDeskScheduler() {
   if (started || process.env.DEAL_DESK_SCHEDULER === 'off') return;
   started = true;
@@ -108,6 +130,10 @@ export function startDealDeskScheduler() {
     setInterval(() => guarded('waiting', waitingTick), 15000),
     setInterval(() => guarded('sla', slaTick), 30000),
     setInterval(() => guarded('stuck', stuckProcessingTick), 60000),
+    setInterval(() => guarded('advance', advanceTick), AUTO_ADVANCE_SWEEP_MS),
+    setInterval(() => guarded('statusText', customerStatusTextTick), 60000),
+    setInterval(() => guarded('sold', soldTick), 60_000),
   ];
   timers.forEach((t) => (t as any).unref?.());
+  setImmediate(() => guarded('sold', soldTick));
 }

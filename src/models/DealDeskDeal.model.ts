@@ -1,5 +1,6 @@
 import mongoose, { Schema, Document, Types } from 'mongoose';
 import { DEAL_STAGES, DEAL_SOURCES, DOCUMENT_KINDS, DealStage, DealSource, DealDocumentKind } from '../services/dealDesk/constants';
+import { applyVehicleStockKey } from '../services/dealDesk/duplicateStock';
 
 export interface IDealPersonRef {
   id?: Types.ObjectId;
@@ -51,6 +52,13 @@ export interface IDealLenderMatch {
   baseRate?: number;
   rateSteps?: { label: string; value: number }[];
   maxLtv?: number;
+  /** This deal's LTV. Null when book value is missing. */
+  ltv?: number | null;
+  /** Documented DTI cap. Null when unknown. */
+  maxDti?: number | null;
+  backendHeadroom?: number | null;
+  hasBackendRoom?: boolean;
+  rankingExplain?: { factor: string; value?: string | number | null; effect: string }[];
   flat?: number;
   flatPct?: number;
   processingFee?: number;
@@ -105,6 +113,8 @@ export interface IDealDeskDeal extends Document {
     dealDate?: Date;
     salesRepName?: string;
     leadSource?: string;
+    /** Provider behind the lead (DealersCloud, a credit app, …). Not a stage. */
+    sourceProvider?: string;
     appointmentSet?: boolean;
     walkaroundVideoSent?: boolean;
     deliveryToday?: boolean;
@@ -121,7 +131,7 @@ export interface IDealDeskDeal extends Document {
     address?: { street?: string; city?: string; state?: string; zip?: string };
     leadId?: Types.ObjectId;
   };
-  coBuyer?: {
+    coBuyer?: {
     present?: boolean;
     firstName?: string;
     lastName?: string;
@@ -134,10 +144,13 @@ export interface IDealDeskDeal extends Document {
     jobTitle?: string;
     employmentMonths?: number;
     relationship?: string;
+    creditScore?: number;
   };
   vehicle: {
     vin?: string;
     stockNumber?: string;
+    /** Uppercase trimmed stock number. Internal lookup key, never sent to clients. */
+    stockKey?: string;
     year?: number;
     make?: string;
     model?: string;
@@ -159,6 +172,8 @@ export interface IDealDeskDeal extends Document {
     trim?: string;
     color?: string;
     mileage?: number;
+    /** First trade's appraised value. Written only while multi-trade is on. */
+    acv?: number;
     allowance?: number;
     desiredValue?: number;
     payoff?: number;
@@ -166,6 +181,27 @@ export interface IDealDeskDeal extends Document {
     payoffGoodThrough?: Date;
     lienholder?: string;
   };
+  /**
+   * Extra trade-ins. Absent on older deals — those still use `tradeIn`.
+   * No default, so a missing array is not stored as [] and cannot hide a
+   * legacy trade. Written only while DEAL_DESK_MULTI_TRADE is on.
+   */
+  trades?: {
+    vin?: string;
+    year?: number;
+    make?: string;
+    model?: string;
+    trim?: string;
+    color?: string;
+    mileage?: number;
+    acv?: number;
+    allowance?: number;
+    desiredValue?: number;
+    payoff?: number;
+    payoffPerDiem?: number;
+    payoffGoodThrough?: Date;
+    lienholder?: string;
+  }[];
   fourSquare: {
     salePrice?: number;
     docFee?: number;
@@ -175,7 +211,13 @@ export interface IDealDeskDeal extends Document {
     backendProducts?: number;
     desiredPayment?: number;
     desiredTerm?: number;
-    purchaseType?: 'cash' | 'finance';
+    purchaseType?: 'cash' | 'finance' | 'purchase_contract';
+    /** In-house contract APR (percent). Used when purchase type is purchase_contract. */
+    rate?: number;
+    /** In-house contract term in months. */
+    term?: number;
+    /** In-house contract monthly payment. */
+    monthlyPayment?: number;
     downPaymentWhen?: string;
     downPaymentMethod?: 'cash' | 'personal_check' | 'cashiers_check' | 'card';
     priceComments?: string;
@@ -226,6 +268,9 @@ export interface IDealDeskDeal extends Document {
     estPayment?: number;
     readiness: number;
     flags: IDealFlag[];
+    warnings?: { code: string; message: string }[];
+    backendTarget?: number;
+    amountFinancedBeforeBackend?: number;
     aiSummary?: string;
     aiProvider?: string;
     extraction?: Record<string, unknown>;
@@ -257,12 +302,160 @@ export interface IDealDeskDeal extends Document {
     cancelledAt?: Date;
   };
   needsInfoNote?: string;
+  /** Optional structured needs-info items. Unresolved rows block auto-advance. */
+  needsInfoItems?: { label?: string; status?: string; resolved?: boolean; done?: boolean }[];
+  /** Open price / discount / pricing-approval request. Open status blocks auto-advance. */
+  priceRequest?: { status?: string; amount?: number; note?: string; requestedAt?: Date } | null;
+  pricingApproval?: { status?: string; amount?: number; note?: string } | null;
+  discountRequest?: { status?: string; amount?: number; note?: string } | null;
+  /** Numeric DealersCloud deal number recorded when the deal is marked signed. */
+  dcDealNumber?: number | null;
+  /** Visible auto-advance hold. Cleared when a later evaluation finds no reasons. */
+  autoAdvanceHold?: { reasons: { code: string; label: string }[]; at: Date } | null;
   cancelReason?: string;
   /** Set while the deal is marked Dead (archived). Cleared on restore. */
   dead?: { at: Date; by?: { id?: Types.ObjectId; name?: string }; reason: string; fromStage: DealStage } | null;
+  /** True once a deal is signed, funded, or dead and nobody has recorded an F&I outcome. */
+  outcomePending?: boolean;
   /** Deposit taken during Working / Deposit. */
   deposit?: { amount?: number; method?: string; receivedAt?: Date | null; receivedBy?: { id?: Types.ObjectId; name?: string } | null; note?: string };
   depositRequested?: boolean;
+  /** DealersCloud credit-app identity. The id is unique per organization when present. */
+  externalRefs?: {
+    dealersCloud?: {
+      id?: string;
+      source?: string;
+      provider?: string;
+      leadType?: string;
+      /** Deal id a clerk saved after typing the handoff into DealersCloud. */
+      dealId?: string;
+      /** https link on dealerscloud.com or autodealerscloud.com. */
+      dealUrl?: string;
+    };
+  };
+  /**
+   * Frozen "send to DealersCloud" packet. Phase A stores it for a person to
+   * type in. Nothing here is written to DealersCloud by the server.
+   */
+  dcHandoff?: {
+    status?: 'requested' | 'entered' | 'failed';
+    requestedBy?: IDealPersonRef;
+    requestedAt?: Date;
+    snapshot?: Record<string, unknown>;
+    fieldOrder?: string[];
+    entrySheet?: string;
+    dcDealId?: string;
+    dcUrl?: string;
+    note?: string;
+    updatedBy?: IDealPersonRef;
+    updatedAt?: Date;
+    history?: Record<string, unknown>[];
+  };
+  /** Person hold plus the immutable log of automatic stage moves. */
+  autoAdvance?: {
+    paused?: boolean;
+    pausedAt?: Date;
+    pausedBy?: IDealPersonRef;
+    resumedAt?: Date;
+    status?: string;
+    waitingOn?: string[];
+    blockers?: { code?: string; label?: string }[];
+    history?: {
+      from: string;
+      to: string;
+      at: Date;
+      by: 'auto';
+      reasons: string[];
+      readiness?: number | null;
+      lenderId?: string | null;
+    }[];
+    signingText?: { status?: 'pending' | 'sent'; body?: string; draftedAt?: Date; sentAt?: Date };
+    builderFingerprint?: string;
+    builderResult?: string;
+    lastEvaluatedAt?: Date;
+    hold?: { reasons: { code: string; label: string }[]; at: Date } | null;
+    manualMoveBack?: {
+      at: Date;
+      from: string;
+      to: string;
+      reason: string;
+      by?: IDealPersonRef;
+      materialFingerprint?: string;
+      clearedAt?: Date;
+    } | null;
+  };
+  alternatives?: {
+    generatedAt?: Date;
+    inputs?: Record<string, unknown>;
+    reasons?: string[];
+    fingerprint?: string;
+    notifiedFingerprint?: string;
+    options?: Record<string, unknown>[];
+  };
+  /**
+   * Customer status link. The raw token is never stored — only its SHA-256.
+   * `tokenHash` is excluded from ordinary reads.
+   */
+  customerStatusLink?: {
+    tokenHash?: string;
+    expiresAt?: Date;
+    revokedAt?: Date | null;
+    createdAt?: Date;
+    createdBy?: IDealPersonRef;
+    updatedAt?: Date;
+    pendingAutoText?: boolean;
+  } | null;
+  /** Set when this deal's unit sold on another deal or left inventory. */
+  vehicleSold?: {
+    stockNumber?: string | null;
+    vin?: string | null;
+    soldOnDealId?: string | null;
+    soldOnDealNumber?: number | null;
+    source?: 'deal' | 'inventory' | 'dealerscloud';
+    at: Date;
+    resolvedAt?: Date | null;
+    notifiedAt?: Date | null;
+    notifyKey?: string | null;
+  } | null;
+  turnCar?: {
+    originalVehicle?: Record<string, unknown> | null;
+    chosenVehicleId?: string | null;
+    optionsCount?: number;
+    chosenAt?: Date | null;
+    chosenBy?: IDealPersonRef | null;
+    source?: 'staff' | 'customer_pick';
+    sold?: boolean | null;
+    offeredAt?: Date | null;
+    notifiedAt?: Date | null;
+    notifyKey?: string | null;
+    lowestPayment?: number | null;
+  } | null;
+  turnCarsCache?: {
+    fingerprint?: string;
+    generatedAt?: Date;
+    options?: Record<string, unknown>[];
+    facets?: { bodyType?: string[] };
+  } | null;
+  turnCarsLink?: {
+    tokenHash?: string;
+    createdAt?: Date;
+    expiresAt?: Date;
+    revokedAt?: Date | null;
+    createdBy?: IDealPersonRef;
+    showRates?: boolean;
+    showCreditDetails?: boolean;
+    views?: number;
+    firstViewedAt?: Date | null;
+    lastViewedAt?: Date | null;
+    shareMethod?: 'text' | 'copy' | 'in_person' | null;
+    sharedAt?: Date | null;
+    lastTextedAt?: Date | null;
+    tokenEncrypted?: string | null;
+    version?: number;
+    updatedAt?: Date | null;
+    lastViewedVehicleIds?: string[];
+  } | null;
+  customerPick?: { vehicleId?: string; at?: Date } | null;
   lastActivityAt: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -320,6 +513,11 @@ const LenderMatchSchema = new Schema<IDealLenderMatch>(
     baseRate: Number,
     rateSteps: { type: [{ label: String, value: Number, _id: false }], default: undefined },
     maxLtv: Number,
+    ltv: Number,
+    maxDti: Number,
+    backendHeadroom: Number,
+    hasBackendRoom: Boolean,
+    rankingExplain: { type: [{ factor: String, value: Schema.Types.Mixed, effect: String, _id: false }], default: undefined },
     flat: Number,
     flatPct: Number,
     processingFee: Number,
@@ -402,6 +600,7 @@ const DealDeskDealSchema = new Schema<IDealDeskDeal>(
       dealDate: Date,
       salesRepName: String,
       leadSource: String,
+      sourceProvider: String,
       appointmentSet: Boolean,
       walkaroundVideoSent: Boolean,
       deliveryToday: Boolean,
@@ -430,10 +629,12 @@ const DealDeskDealSchema = new Schema<IDealDeskDeal>(
       jobTitle: String,
       employmentMonths: Number,
       relationship: String,
+      creditScore: Number,
     },
     vehicle: {
       vin: { type: String, trim: true, uppercase: true },
       stockNumber: { type: String, trim: true },
+      stockKey: { type: String, select: false },
       year: Number,
       make: String,
       model: String,
@@ -455,12 +656,37 @@ const DealDeskDealSchema = new Schema<IDealDeskDeal>(
       trim: String,
       color: String,
       mileage: Number,
+      acv: Number,
       allowance: Number,
       desiredValue: Number,
       payoff: Number,
       payoffPerDiem: Number,
       payoffGoodThrough: Date,
       lienholder: String,
+    },
+    trades: {
+      type: [
+        new Schema(
+          {
+            vin: { type: String, trim: true, uppercase: true },
+            year: Number,
+            make: String,
+            model: String,
+            trim: String,
+            color: String,
+            mileage: Number,
+            acv: Number,
+            allowance: Number,
+            desiredValue: Number,
+            payoff: Number,
+            payoffPerDiem: Number,
+            payoffGoodThrough: Date,
+            lienholder: String,
+          },
+          { _id: true },
+        ),
+      ],
+      default: undefined,
     },
     fourSquare: {
       salePrice: Number,
@@ -471,7 +697,10 @@ const DealDeskDealSchema = new Schema<IDealDeskDeal>(
       backendProducts: Number,
       desiredPayment: Number,
       desiredTerm: Number,
-      purchaseType: { type: String, enum: ['cash', 'finance'] },
+      purchaseType: { type: String, enum: ['cash', 'finance', 'purchase_contract'] },
+      rate: Number,
+      term: Number,
+      monthlyPayment: Number,
       downPaymentWhen: String,
       downPaymentMethod: { type: String, enum: ['cash', 'personal_check', 'cashiers_check', 'card'] },
       priceComments: String,
@@ -518,6 +747,9 @@ const DealDeskDealSchema = new Schema<IDealDeskDeal>(
       estPayment: Number,
       readiness: Number,
       flags: { type: [FlagSchema], default: undefined },
+      warnings: { type: [{ code: String, message: String, _id: false }], default: undefined },
+      backendTarget: Number,
+      amountFinancedBeforeBackend: Number,
       aiSummary: String,
       aiProvider: String,
       extraction: Schema.Types.Mixed,
@@ -548,7 +780,22 @@ const DealDeskDealSchema = new Schema<IDealDeskDeal>(
       cancelledAt: Date,
     },
     needsInfoNote: String,
+    needsInfoItems: { type: [{ label: String, status: String, resolved: Boolean, done: Boolean, _id: false }], default: undefined },
+    priceRequest: {
+      status: String,
+      amount: Number,
+      note: String,
+      requestedAt: Date,
+    },
+    pricingApproval: { status: String, amount: Number, note: String },
+    discountRequest: { status: String, amount: Number, note: String },
+    dcDealNumber: { type: Number, default: undefined },
+    autoAdvanceHold: {
+      reasons: { type: [{ code: String, label: String, _id: false }], default: undefined },
+      at: Date,
+    },
     cancelReason: String,
+    outcomePending: Boolean,
     dead: {
       type: new Schema(
         {
@@ -575,17 +822,248 @@ const DealDeskDealSchema = new Schema<IDealDeskDeal>(
       default: undefined,
     },
     depositRequested: Boolean,
+    externalRefs: {
+      dealersCloud: {
+        id: { type: String, trim: true },
+        source: { type: String, trim: true },
+        provider: { type: String, trim: true },
+        leadType: { type: String, trim: true },
+        dealId: { type: String, trim: true },
+        dealUrl: { type: String, trim: true },
+      },
+    },
+    dcHandoff: {
+      type: new Schema(
+        {
+          status: { type: String, enum: ['requested', 'entered', 'failed'] },
+          requestedBy: PersonRef,
+          requestedAt: Date,
+          snapshot: Schema.Types.Mixed,
+          fieldOrder: { type: [String], default: undefined },
+          entrySheet: { type: String, maxlength: 50000 },
+          dcDealId: { type: String, trim: true, maxlength: 64 },
+          dcUrl: { type: String, trim: true, maxlength: 2000 },
+          note: { type: String, trim: true, maxlength: 1000 },
+          updatedBy: PersonRef,
+          updatedAt: Date,
+          history: { type: [Schema.Types.Mixed], default: undefined },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    autoAdvance: {
+      paused: Boolean,
+      pausedAt: Date,
+      pausedBy: PersonRef,
+      resumedAt: Date,
+      status: String,
+      waitingOn: [String],
+      blockers: { type: [{ code: String, label: String, _id: false }], default: undefined },
+      history: {
+        type: [
+          new Schema(
+            {
+              from: { type: String, required: true },
+              to: { type: String, required: true },
+              at: { type: Date, required: true },
+              by: { type: String, enum: ['auto'], required: true },
+              reasons: { type: [String], default: [] },
+              readiness: Number,
+              lenderId: String,
+            },
+            { _id: false },
+          ),
+        ],
+        default: undefined,
+      },
+      signingText: {
+        status: { type: String, enum: ['pending', 'sent'] },
+        body: String,
+        draftedAt: Date,
+        sentAt: Date,
+      },
+      builderFingerprint: String,
+      builderResult: String,
+      lastEvaluatedAt: Date,
+      hold: {
+        reasons: { type: [{ code: String, label: String, _id: false }], default: undefined },
+        at: Date,
+      },
+      manualMoveBack: {
+        at: Date,
+        from: String,
+        to: String,
+        reason: String,
+        by: PersonRef,
+        materialFingerprint: String,
+        clearedAt: Date,
+      },
+    },
+    alternatives: {
+      generatedAt: Date,
+      inputs: Schema.Types.Mixed,
+      reasons: [String],
+      fingerprint: String,
+      notifiedFingerprint: String,
+      options: { type: [Schema.Types.Mixed], default: undefined },
+    },
+    customerStatusLink: {
+      type: new Schema(
+        {
+          tokenHash: { type: String, select: false },
+          expiresAt: Date,
+          revokedAt: { type: Date, default: null },
+          createdAt: Date,
+          createdBy: PersonRef,
+          updatedAt: Date,
+          pendingAutoText: { type: Boolean, default: false },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    vehicleSold: {
+      type: new Schema(
+        {
+          stockNumber: String,
+          vin: String,
+          soldOnDealId: String,
+          soldOnDealNumber: Number,
+          source: { type: String, enum: ['deal', 'inventory', 'dealerscloud'] },
+          at: Date,
+          resolvedAt: Date,
+          notifiedAt: Date,
+          notifyKey: String,
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    turnCar: {
+      type: new Schema(
+        {
+          originalVehicle: Schema.Types.Mixed,
+          chosenVehicleId: String,
+          optionsCount: Number,
+          chosenAt: Date,
+          chosenBy: PersonRef,
+          source: { type: String, enum: ['staff', 'customer_pick'] },
+          sold: Boolean,
+          offeredAt: Date,
+          notifiedAt: Date,
+          notifyKey: String,
+          lowestPayment: Number,
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    turnCarsCache: {
+      type: new Schema(
+        {
+          fingerprint: String,
+          generatedAt: Date,
+          options: { type: [Schema.Types.Mixed], default: undefined },
+          facets: { bodyType: [String] },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    turnCarsLink: {
+      type: new Schema(
+        {
+          tokenHash: { type: String, select: false },
+          createdAt: Date,
+          expiresAt: Date,
+          revokedAt: Date,
+          createdBy: PersonRef,
+          showRates: Boolean,
+          showCreditDetails: Boolean,
+          views: { type: Number, default: 0 },
+          firstViewedAt: Date,
+          lastViewedAt: Date,
+          shareMethod: { type: String, enum: ['text', 'copy', 'in_person'] },
+          sharedAt: Date,
+          lastTextedAt: Date,
+          tokenEncrypted: { type: String, select: false },
+          version: { type: Number, default: 1 },
+          updatedAt: Date,
+          lastViewedVehicleIds: { type: [String], default: undefined },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    customerPick: {
+      type: new Schema({ vehicleId: String, at: Date }, { _id: false }),
+      default: undefined,
+    },
     lastActivityAt: { type: Date, default: Date.now },
   },
   { timestamps: true, collection: 'dealdesk_deals' },
 );
 
+DealDeskDealSchema.pre('save', function syncStockKey() {
+  applyVehicleStockKey(this as any);
+});
+
 DealDeskDealSchema.index({ organizationId: 1, dealNumber: 1 }, { unique: true });
+// Partial unique index: only documents that already store a string id are included.
+// Existing deals have no dealersCloud id, so building this index does not reject them.
+DealDeskDealSchema.index(
+  { organizationId: 1, 'externalRefs.dealersCloud.id': 1 },
+  {
+    unique: true,
+    partialFilterExpression: { 'externalRefs.dealersCloud.id': { $type: 'string' } },
+    name: 'deal_org_dealerscloud_id_unique',
+  },
+);
 DealDeskDealSchema.index({ organizationId: 1, stage: 1, stageEnteredAt: 1 });
 DealDeskDealSchema.index({ organizationId: 1, 'dead.at': -1 });
 DealDeskDealSchema.index({ organizationId: 1, 'salesperson.id': 1, createdAt: -1 });
 DealDeskDealSchema.index({ stage: 1, 'offer.expiresAt': 1 });
+DealDeskDealSchema.index(
+  { organizationId: 1, 'dcHandoff.status': 1, 'dcHandoff.requestedAt': 1 },
+  {
+    partialFilterExpression: { 'dcHandoff.status': { $type: 'string' } },
+    name: 'deal_org_dc_handoff_status',
+  },
+);
 DealDeskDealSchema.index({ organizationId: 1, createdAt: -1 });
+// Case-insensitive stock checks use the stored uppercase key. Partial so empty stocks are not indexed.
+DealDeskDealSchema.index(
+  { organizationId: 1, 'vehicle.stockKey': 1 },
+  { name: 'org_vehicle_stockKey', partialFilterExpression: { 'vehicle.stockKey': { $gt: '' } } },
+);
+DealDeskDealSchema.index(
+  { 'customerStatusLink.tokenHash': 1 },
+  {
+    unique: true,
+    name: 'deal_customer_status_token_hash',
+    partialFilterExpression: { 'customerStatusLink.tokenHash': { $type: 'string' } },
+  },
+);
+DealDeskDealSchema.index(
+  { 'customerStatusLink.pendingAutoText': 1 },
+  {
+    name: 'deal_customer_status_pending_text',
+    partialFilterExpression: { 'customerStatusLink.pendingAutoText': true },
+  },
+);
+DealDeskDealSchema.index(
+  { 'turnCarsLink.tokenHash': 1 },
+  { name: 'turn_cars_link_token', partialFilterExpression: { 'turnCarsLink.tokenHash': { $type: 'string' } } },
+);
+DealDeskDealSchema.index(
+  { organizationId: 1, 'vehicleSold.at': -1 },
+  { name: 'org_vehicle_sold', partialFilterExpression: { 'vehicleSold.at': { $type: 'date' } } },
+);
+DealDeskDealSchema.index(
+  { organizationId: 1, stage: 1, 'vehicle.vin': 1 },
+  { name: 'org_stage_vehicle_vin', partialFilterExpression: { 'vehicle.vin': { $type: 'string' } } },
+);
 
 export default (mongoose.models.DealDeskDeal as mongoose.Model<IDealDeskDeal>) ||
   mongoose.model<IDealDeskDeal>('DealDeskDeal', DealDeskDealSchema);

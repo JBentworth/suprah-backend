@@ -21,7 +21,7 @@ export const NOTIFICATION_TYPES = [
   'ai_agent_handoff_needed', 'ai_technical_failures_alert', 'lead_note_mention', 'missed_call', 'lead_message', 'lead_rep_replied', 'lead_split_deal', 'automation_alert',
   'new_lead', 'lead_assigned', 'lead_status_changed', 'lead_new_inquiry', 'lead_inquiry_review',
   'one_room_mention', 'one_room_prep', 'one_room_ready', 'one_room_payment',
-  'crm_message', 'crm_task_assigned', 'crm_task_due', 'crm_biometric', 'crm_timeproof',
+  'crm_message', 'deal_desk_mention', 'crm_task_assigned', 'crm_task_due', 'crm_biometric', 'crm_timeproof',
   'feed_mention_post', 'feed_mention_comment', 'feed_comment_on_post', 'feed_announcement',
   'pm_task_assigned', 'pm_task_comment', 'pm_task_status', 'pm_task_updated',
   'pm_group_added', 'pm_task_mention', 'pm_task_deadline',
@@ -64,6 +64,11 @@ export const NOTIFICATION_TYPES = [
   'location_share_requested',
   'agent_idle', 'agent_idle_escalation', 'agent_idle_stage2', 'agent_idle_stage3', 'agent_screen_recording_missing',
   'customer_call_requested',
+  'deal_desk_ready',
+  'deal_desk_options',
+  'deal_desk_vehicle_sold',
+  'deal_desk_turn_cars',
+  'deal_desk_customer_pick',
 ] as const;
 
 export type NotificationType = typeof NOTIFICATION_TYPES[number];

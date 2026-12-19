@@ -118,6 +118,8 @@ import suprahMeetRoute from "./suprahMeet.route";
 // ➕ DEAL DESK — AI Deal Builder, Supra New Deal channel, Deal Queue, F&I rotation
 import dealDeskRoute from "./dealDesk.routes";
 import dealDeskPublicRoute from "./dealDeskPublic.routes";
+import dealStatusPublicRoute from "./dealStatusPublic.routes";
+import dealDeskTurnCarsPublicRoute from "./dealDeskTurnCarsPublic.routes";
 import oneRoomRoute from "./oneRoom.routes";
 import onlineBookingRoute from "./onlineBooking.routes";
 import onlineBookingPublicRoute from "./onlineBookingPublic.routes";
@@ -332,6 +334,14 @@ const defaultRoutes = [
   {
     path: "/public/deal-desk",
     route: dealDeskPublicRoute,
+  },
+  {
+    path: "/public/deal-status",
+    route: dealStatusPublicRoute,
+  },
+  {
+    path: "/public/turn-cars",
+    route: dealDeskTurnCarsPublicRoute,
   },
   {
     path: "/public/files",

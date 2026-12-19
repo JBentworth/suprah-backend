@@ -3,6 +3,7 @@ import SupraSpaceConversation from '../models/SupraSpaceConversation.model';
 import SupraSpaceMessage from '../models/SupraSpaceMessage.model';
 import { getIO } from '../socket/supraspace.socket';
 import { notifyMentionedMembers, pushToConversationMembers } from '../controllers/supraspace.controller';
+import { queueAgentWebhookForMessage } from '../services/supraspaceAgentWebhook.service';
 import { stripMessageFormatting, truncateWithEllipsis } from '../utils/messagePreview';
 import logger from '../utils/logger';
 
@@ -84,6 +85,12 @@ async function emitScheduledMessage(messageId: string) {
     }).catch((error) =>
       logger.warn({ error }, "[SupraSpaceSchedule] Mention push failed"),
     );
+  }
+
+  try {
+    queueAgentWebhookForMessage(message, conversation);
+  } catch (error) {
+    logger.warn({ error }, '[SupraSpaceSchedule] Agent webhook skipped');
   }
 }
 

@@ -23,6 +23,7 @@ import {
 import {
   CLOSED_STAGES,
   CONSENT_TEXT,
+  DEAL_SOURCES,
   DEAL_STAGES,
   DOCUMENT_KINDS,
   OPEN_STAGES,
@@ -33,6 +34,7 @@ import {
   isCashDeal,
   DealStage,
 } from '../services/dealDesk/constants';
+import { canMarkSignedFromStage, canMoveDealBack, manualMoveBackRecord, parseDcDealNumber, previousStageOf, resolveMoveBackTarget } from '../services/dealDesk/stageMoves';
 import {
   assertAdmin,
   assertCanView,
@@ -43,6 +45,7 @@ import {
   slaFor,
 } from '../services/dealDesk/access';
 import { transition, postSystemMessage, logEvent } from '../services/dealDesk/queue';
+import { noteCustomerStatusChange } from '../services/dealDesk/customerStatusNotify';
 import {
   acceptOffer,
   declineOffer,
@@ -61,6 +64,7 @@ import {
 import { rolesFor } from '../services/dealDesk/access';
 import { buildSummaryPdf } from '../services/dealDesk/summaryPdf';
 import { PARTNER_LENDERS } from '../services/dealDesk/partnerLenders';
+import { startDealForLead } from '../services/dealDesk/fromLead';
 import { submitProblems } from '../services/dealDesk/submit';
 import { rankLenders } from '../services/dealDesk/lenderEngine';
 import { applyLenderEligibility, lenderEligibilityEnabled, mirrorFirstTimeBuyer, readDealFacts } from '../services/dealDesk/lenderEligibility';
@@ -68,12 +72,19 @@ import { attachStoredEligibilityRules } from '../services/dealDesk/lenderRuleLoo
 import { startAnalysis, recomputeNumbers } from '../services/dealDesk/pipeline';
 import { getQueueMetrics, MetricsRange } from '../services/dealDesk/metrics';
 import { toDealDetail, toDealSummary, toMessageDTO } from '../services/dealDesk/serialize';
+import { duplicateStockWarningEnabled, normalizeStockNumber, updateChangesStock } from '../services/dealDesk/duplicateStock';
+import type { DuplicateStockHit } from '../services/dealDesk/duplicateStock';
+import { findOpenDuplicateStock, summarizeDeals } from '../services/dealDesk/duplicateStockQuery';
 import { emitDealChanged, emitDealMessage, emitToStaff, emitToUser } from '../services/dealDesk/realtime';
-import { decryptPii, encryptPii, normalizeSsn, piiEncryptionAvailable } from '../services/dealDesk/pii';
+import { decryptPii, encryptPii, ensurePiiKeysReady, normalizeSsn, piiEncryptionAvailable, piiNeedsReencrypt, reencryptPii } from '../services/dealDesk/pii';
 import { deleteDealFile, getDealFileStream, putDealFile } from '../services/dealDesk/storage';
 import { hasBlockingFlags } from '../services/dealDesk/analysis';
 import { aiProvider } from '../services/dealDesk/ai';
 import { DealDeskFmPresence } from '../models/DealDeskSupport.model';
+import { dealBuilderRankingV2Enabled, multiTradeEnabled, purchaseContractEnabled } from '../services/dealDesk/flags';
+import { applyDealBuilderRanking, structuralDealWarnings } from '../services/dealDesk/rankingV2';
+import { loadDealApprovalView, orderMatchesByTrackRecord, trackDealDead, trackDealRestored } from '../services/dealDesk/approvalAccuracy.service';
+import { applyMultiTradeWrite, MAX_TRADES } from '../services/dealDesk/trades';
 
 /* ───────────────────────── validation ───────────────────────── */
 
@@ -84,7 +95,10 @@ const num = z.preprocess(
 const str = (max = 200) => z.preprocess((v) => (v === null || v === undefined ? undefined : String(v).trim()), z.string().max(max).optional());
 const bool = z.preprocess((v) => (v === '' || v === null || v === undefined ? undefined : v === true || v === 'true'), z.boolean().optional());
 
-const dealInputSchema = z.object({
+function dealInputSchema() {
+  const purchase = purchaseContractEnabled();
+  const multi = multiTradeEnabled();
+  return z.object({
   customer: z
     .object({
       firstName: str(80),
@@ -98,7 +112,16 @@ const dealInputSchema = z.object({
     .partial()
     .optional(),
   worksheet: z
-    .object({ dealDate: str(30), salesRepName: str(120), leadSource: str(80), appointmentSet: bool, walkaroundVideoSent: bool, deliveryToday: bool, outOfState: bool })
+    .object({
+      dealDate: str(30),
+      salesRepName: str(120),
+      leadSource: str(80),
+      sourceProvider: str(80),
+      appointmentSet: bool,
+      walkaroundVideoSent: bool,
+      deliveryToday: bool,
+      outOfState: bool,
+    })
     .partial()
     .optional(),
   coBuyer: z
@@ -152,9 +175,38 @@ const dealInputSchema = z.object({
       payoffPerDiem: num,
       payoffGoodThrough: str(30),
       lienholder: str(120),
+      ...(multi ? { acv: num } : {}),
     })
     .partial()
     .optional(),
+  ...(multi
+    ? {
+        trades: z
+          .array(
+            z
+              .object({
+                vin: str(20),
+                year: num,
+                make: str(60),
+                model: str(60),
+                trim: str(80),
+                color: str(40),
+                mileage: num,
+                miles: num,
+                acv: num,
+                allowance: num,
+                desiredValue: num,
+                payoff: num,
+                payoffPerDiem: num,
+                payoffGoodThrough: str(30),
+                lienholder: str(120),
+              })
+              .partial(),
+          )
+          .max(MAX_TRADES)
+          .optional(),
+      }
+    : {}),
   fourSquare: z
     .object({
       salePrice: num,
@@ -165,7 +217,8 @@ const dealInputSchema = z.object({
       backendProducts: num,
       desiredPayment: num,
       desiredTerm: num,
-      purchaseType: z.enum(['cash', 'finance']).optional(),
+      purchaseType: (purchase ? z.enum(['cash', 'finance', 'purchase_contract']) : z.enum(['cash', 'finance'])).optional(),
+      ...(purchase ? { rate: num, term: num, monthlyPayment: num } : {}),
       downPaymentWhen: str(80),
       downPaymentMethod: z.enum(['cash', 'personal_check', 'cashiers_check', 'card']).optional(),
       priceComments: str(500),
@@ -211,11 +264,28 @@ const dealInputSchema = z.object({
   salespersonId: str(40),
   source: z.enum(['supra', 'crm']).optional(),
 });
+}
 
-type DealInput = z.infer<typeof dealInputSchema>;
+type DealInput = {
+  customer?: any;
+  worksheet?: any;
+  coBuyer?: any;
+  vehicle?: any;
+  tradeIn?: any;
+  trades?: any[];
+  fourSquare?: any;
+  creditApp?: any;
+  deposit?: any;
+  salespersonId?: string;
+  source?: 'supra' | 'crm';
+};
+
+export function parseDealInput(body: unknown): DealInput {
+  return dealInputSchema().parse(body || {}) as DealInput;
+}
 
 /** Flatten validated input into dotted $set paths, applying PII rules. */
-function buildDealSet(input: DealInput, req: Request): { set: Record<string, unknown>; unset: string[] } {
+function buildDealSet(input: DealInput, req: Request, existing?: any): { set: Record<string, unknown>; unset: string[] } {
   const set: Record<string, unknown> = {};
   const unset: string[] = [];
   const sections = ['worksheet', 'customer', 'coBuyer', 'vehicle', 'tradeIn', 'fourSquare', 'creditApp'] as const;
@@ -292,6 +362,7 @@ function buildDealSet(input: DealInput, req: Request): { set: Record<string, unk
     delete set[k];
     unset.push(k);
   }
+  applyMultiTradeWrite(input, set, existing, unset);
   return { set, unset };
 }
 
@@ -312,9 +383,39 @@ async function loadDeal(req: Request, id: string = String(req.params.id)) {
 
 const ok = (res: Response, data: unknown, message = 'OK', status = 200) => res.status(status).json(new ApiResponse(status, data, message));
 
+async function warnDuplicateStock(deal: { _id?: unknown; organizationId?: unknown; vehicle?: { stockNumber?: string | null } | null }): Promise<DuplicateStockHit[] | undefined> {
+  if (!duplicateStockWarningEnabled()) return undefined;
+  try {
+    return await findOpenDuplicateStock({
+      organizationId: deal.organizationId,
+      stockNumber: deal.vehicle?.stockNumber,
+      excludeDealId: deal._id,
+    });
+  } catch (err) {
+    console.error('[deal-desk] duplicate stock lookup failed', err);
+    return [];
+  }
+}
+
+function detailOf(deal: any, duplicateStock?: DuplicateStockHit[], approval?: { currentPrediction?: unknown; outcome?: unknown } | null) {
+  if (duplicateStock === undefined && approval == null) return toDealDetail(deal);
+  return toDealDetail(deal, { ...(duplicateStock === undefined ? {} : { duplicateStock }), ...(approval != null ? { approval } : {}) });
+}
+
+function queueAutoAdvance(dealId: unknown) {
+  import('../services/dealDesk/autoAdvance')
+    .then(({ kickAutoAdvance }) => kickAutoAdvance(dealId))
+    .catch((err) => console.error('[deal-desk] auto-advance queue failed', (err as any)?.message || err));
+}
+
 /* ───────────────────────── bootstrap ───────────────────────── */
 
 export const getBootstrap = asyncHandler(async (req: Request, res: Response) => {
+  try {
+    await ensurePiiKeysReady();
+  } catch {
+    // Capability flag stays false when provisioning fails.
+  }
   const { actor, roles, settings } = await contextFromRequest(req);
   const presence = roles.isFm
     ? await DealDeskFmPresence.findOne({ organizationId: actor.orgId, userId: actor.id }).lean()
@@ -338,6 +439,20 @@ export const getBootstrap = asyncHandler(async (req: Request, res: Response) => 
     requiredDocuments: REQUIRED_DOCUMENTS,
     requiredDocumentsCash: REQUIRED_DOCUMENTS_CASH,
     documentKinds: DOCUMENT_KINDS,
+    ...(multiTradeEnabled() || purchaseContractEnabled()
+      ? {
+          features: {
+            ...(multiTradeEnabled() ? { multiTrade: true } : {}),
+            ...(purchaseContractEnabled()
+              ? {
+                  purchaseContract: true,
+                  purchaseTypes: ['cash', 'finance', 'purchase_contract'],
+                  purchaseContractDocuments: REQUIRED_DOCUMENTS_CASH,
+                }
+              : {}),
+          },
+        }
+      : {}),
   });
 });
 
@@ -357,6 +472,14 @@ export const listDeals = asyncHandler(async (req: Request, res: Response) => {
   // Dead deals live on their own tab and are left out of everything else.
   if (scope === 'dead') filter['dead.at'] = { $ne: null };
   else filter['dead.at'] = null;
+
+  const { vehicleSoldGuardEnabled } = await import('../services/dealDesk/flags');
+  const { vehicleSoldListFilter, sweepVehicleSold } = await import('../services/dealDesk/vehicleSoldGuard');
+  const soldFilter = vehicleSoldListFilter(vehicleSoldGuardEnabled(), req.query.vehicleSold);
+  if (soldFilter) (filter.$and ||= []).push(soldFilter);
+  if (vehicleSoldGuardEnabled()) {
+    sweepVehicleSold(actor.orgId).catch((err) => console.error('[deal-desk] vehicle sold sweep failed', err));
+  }
 
   if (scope === 'dead') {
     /* any stage */
@@ -391,7 +514,7 @@ export const listDeals = asyncHandler(async (req: Request, res: Response) => {
     .split(',')
     .filter((s) => (DEAL_STAGES as readonly string[]).includes(s));
   if (stages.length) filter.stage = { $in: stages };
-  if (['supra', 'web', 'crm'].includes(String(req.query.source))) filter.source = String(req.query.source);
+  if ((DEAL_SOURCES as readonly string[]).includes(String(req.query.source))) filter.source = String(req.query.source);
   // Stock-number prefix: L / M lots (e.g. ?stock=L)
   const stock = String(req.query.stock || '').toUpperCase();
   if (/^[A-Z]{1,3}$/.test(stock)) filter['vehicle.stockNumber'] = { $regex: `^${stock}`, $options: 'i' };
@@ -423,7 +546,30 @@ export const listDeals = asyncHandler(async (req: Request, res: Response) => {
   ]);
 
   if (oldestFirst) deals.reverse(); // the board reads oldest-waiting first
-  ok(res, { deals: deals.map(toDealSummary), total, page, limit });
+  ok(res, { deals: await summarizeDeals(actor.orgId, deals), total, page, limit });
+});
+
+/** While the form is typing a stock number. Same org as the signed-in user. Never blocks the save. */
+export const stockCheck = asyncHandler(async (req: Request, res: Response) => {
+  const { actor } = await contextFromRequest(req);
+  const rawStock = Array.isArray(req.query.stockNumber) ? req.query.stockNumber[0] : req.query.stockNumber;
+  const rawExclude = Array.isArray(req.query.excludeDealId) ? req.query.excludeDealId[0] : req.query.excludeDealId;
+  const stockNumber = normalizeStockNumber(rawStock);
+  const enabled = duplicateStockWarningEnabled();
+  if (!enabled || !stockNumber) {
+    return ok(res, { enabled, stockNumber: stockNumber || null, duplicateStock: [] });
+  }
+  let duplicateStock: DuplicateStockHit[] = [];
+  try {
+    duplicateStock = await findOpenDuplicateStock({
+      organizationId: actor.orgId,
+      stockNumber,
+      excludeDealId: rawExclude,
+    });
+  } catch (err) {
+    console.error('[deal-desk] duplicate stock lookup failed', err);
+  }
+  ok(res, { enabled: true, stockNumber, duplicateStock });
 });
 
 export const getDeal = asyncHandler(async (req: Request, res: Response) => {
@@ -434,7 +580,7 @@ export const getDeal = asyncHandler(async (req: Request, res: Response) => {
     DealDeskEvent.find({ dealId: deal._id }).sort({ createdAt: -1 }).limit(500).lean(),
   ]);
   ok(res, {
-    deal: toDealDetail(deal),
+    deal: detailOf(deal, await warnDuplicateStock(deal), await loadDealApprovalView(deal)),
     messages: messages.reverse().map(toMessageDTO),
     events: (events as any[]).map((e) => ({ id: String(e._id), action: e.action, actorName: e.actorName, from: e.from, to: e.to, meta: e.meta, createdAt: e.createdAt })),
     permissions: permissionsFor(deal, actor, roles),
@@ -500,7 +646,8 @@ function basePermissions(deal: any, actor: any, roles: any) {
     acceptOffer: isOfferedToMe,
     declineOffer: isOfferedToMe,
     release: (isMyFi || roles.isManager) && (stage === 'working' || stage === 'in_fi'),
-    markSigned: (isMyFi || roles.isManager) && stage === 'in_fi',
+    markSigned: (isMyFi || roles.isManager) && canMarkSignedFromStage(stage),
+    moveBack: (roles.isReviewer || roles.isManager || roles.isAdmin) && !!previousStageOf(deal),
     markFunded: (isMyFi || roles.isManager) && stage === 'signed',
     // admins only: put a deal marked funded by mistake back to Signed
     undoFunded: roles.isAdmin && stage === 'funded',
@@ -530,7 +677,10 @@ function basePermissions(deal: any, actor: any, roles: any) {
 
 export const createDeal = asyncHandler(async (req: Request, res: Response) => {
   const { actor, roles } = await contextFromRequest(req);
-  const input = dealInputSchema.parse(req.body || {});
+  const input = parseDealInput(req.body || {});
+  if (input.creditApp?.ssn) {
+    try { await ensurePiiKeysReady(); } catch { /* last 4 digits still stored */ }
+  }
   const { set } = buildDealSet(input, req);
 
   let salesperson = { id: new Types.ObjectId(actor.id), name: actor.name };
@@ -555,18 +705,72 @@ export const createDeal = asyncHandler(async (req: Request, res: Response) => {
     lastActivityAt: now,
   });
   deal.set(set);
+  const override = req.body?.override === true || req.body?.override === 'true';
+  const { assertVehicleAssignable } = await import('../services/dealDesk/vehicleSoldGuard');
+  await assertVehicleAssignable(
+    { organizationId: deal.organizationId, vehicle: deal.vehicle, fourSquare: deal.fourSquare },
+    { override, isManager: roles.isManager },
+  );
   await deal.save();
   await logEvent(deal, actor, 'created', { source: deal.source });
   emitDealChanged(deal, 'created');
-  ok(res, { deal: toDealDetail(deal) }, 'Deal created', 201);
+  ok(res, { deal: detailOf(deal, await warnDuplicateStock(deal)) }, 'Deal created', 201);
+});
+
+/**
+ * Start Deal from a lead page.
+ * Creates the deal (or reopens the one already open for that lead) and, when
+ * the minimum is on the lead, submits it to the desk in the same click.
+ */
+export const startDealFromLead = asyncHandler(async (req: Request, res: Response) => {
+  const { actor, roles, settings } = await contextFromRequest(req);
+  const { deal, reused } = await startDealForLead(actor, roles, settings, String(req.params.leadId || ''));
+  let current: any = deal;
+  // Only a draft is auto-submitted. A deal already on the desk (or sent back
+  // for info) is returned as-is so a second click does not move it again.
+  if (current.stage === 'draft' && submitProblems(current, false).length === 0) {
+    current = await transition(current, 'submitted', actor, {
+      action: 'submitted',
+      systemMessage: `${actor.name} submitted Deal #${current.dealNumber}.`,
+    });
+    queueAutoAdvance(current?._id);
+  }
+  ok(
+    res,
+    { deal: detailOf(current, await warnDuplicateStock(current)), reused, permissions: permissionsFor(current, actor, roles) },
+    reused ? 'Deal opened' : 'Deal created',
+    reused ? 200 : 201,
+  );
 });
 
 export const updateDeal = asyncHandler(async (req: Request, res: Response) => {
   const { deal, actor, roles } = await loadDeal(req);
   const perms = permissionsFor(deal, actor, roles);
   if (!perms.edit) throw new ApiError(403, 'You can’t edit this deal at its current stage.');
-  const input = dealInputSchema.parse(req.body || {});
-  const { set, unset } = buildDealSet(input, req);
+  const input = parseDealInput(req.body || {});
+  if (input.creditApp?.ssn) {
+    try { await ensurePiiKeysReady(); } catch { /* last 4 digits still stored */ }
+  }
+  const beforeStock = deal.vehicle?.stockNumber;
+  const { set, unset } = buildDealSet(input, req, deal);
+  const stockChanged = updateChangesStock(beforeStock, set, unset);
+  const vinTouched = Object.prototype.hasOwnProperty.call(set, 'vehicle.vin') || unset.includes('vehicle.vin');
+  if (stockChanged || vinTouched) {
+    const { assertVehicleAssignable } = await import('../services/dealDesk/vehicleSoldGuard');
+    const override = req.body?.override === true || req.body?.override === 'true';
+    await assertVehicleAssignable(
+      {
+        organizationId: deal.organizationId,
+        vehicle: {
+          stockNumber: Object.prototype.hasOwnProperty.call(set, 'vehicle.stockNumber') ? set['vehicle.stockNumber'] : deal.vehicle?.stockNumber,
+          vin: Object.prototype.hasOwnProperty.call(set, 'vehicle.vin') ? set['vehicle.vin'] : deal.vehicle?.vin,
+          price: deal.vehicle?.price,
+        },
+        fourSquare: deal.fourSquare,
+      },
+      { override, isManager: roles.isManager, excludeDealId: deal._id },
+    );
+  }
 
   // The FM working the deal can correct anything on it (trade-in, co-signer, vehicle…).
   // This used to keep only Four Square fields, which silently dropped trade-in edits.
@@ -586,15 +790,24 @@ export const updateDeal = asyncHandler(async (req: Request, res: Response) => {
   if (deal.analysis?.computedAt && ['structured', 'ready_for_fi', 'working', 'in_fi'].includes(deal.stage)) {
     fresh = (await recomputeNumbers(String(deal._id))) || deal;
   }
+  try {
+    const { invalidateTurnCarsCache, maybeComputeTurnCarsAfterBuilder } = await import('../services/dealDesk/turnCars');
+    invalidateTurnCarsCache(deal._id);
+    await maybeComputeTurnCarsAfterBuilder(fresh);
+  } catch (err) {
+    console.error('[deal-desk] turn cars after edit failed', err);
+  }
   emitDealChanged(fresh, 'edited');
-  ok(res, { deal: toDealDetail(fresh) }, 'Deal updated');
+  const duplicateStock = stockChanged ? await warnDuplicateStock(fresh) : undefined;
+  queueAutoAdvance(fresh?._id);
+  ok(res, { deal: detailOf(fresh, duplicateStock) }, 'Deal updated');
 });
 
 /* ───────────────────────── change log ───────────────────────── */
 
 const SECTION_LABEL: Record<string, string> = {
   customer: 'Customer', coBuyer: 'Co-signer', worksheet: 'Deal sheet', vehicle: 'Vehicle', tradeIn: 'Trade-in',
-  fourSquare: 'Four Square', creditApp: 'Credit app', deposit: 'Deposit',
+  trades: 'Trade-ins', fourSquare: 'Four Square', creditApp: 'Credit app', deposit: 'Deposit',
 };
 const FIELD_LABEL: Record<string, string> = {
   salePrice: 'Selling price', docFee: 'Doc fee', taxRate: 'Tax rate', downPayment: 'Down payment', backendProducts: 'Products',
@@ -604,7 +817,8 @@ const FIELD_LABEL: Record<string, string> = {
   otherMonthlyIncome: 'Other income', employmentMonths: 'Time at job', residenceMonths: 'Time at address', housingPayment: 'Housing payment',
   creditHistoryMonths: 'Credit history', creditUnionMember: 'Credit union member',
   monthlyDebt: 'Monthly debt', creditScore: 'Credit score', stockNumber: 'Stock #', vin: 'VIN', vtrNumber: 'VTR #', mileage: 'Mileage',
-  allowance: 'Trade allowance', desiredValue: 'Desired trade value', payoff: 'Payoff', payoffPerDiem: 'Payoff per diem',
+  allowance: 'Trade allowance', acv: 'ACV', desiredValue: 'Desired trade value', payoff: 'Payoff', payoffPerDiem: 'Payoff per diem',
+  rate: 'Rate', term: 'Term', monthlyPayment: 'Monthly payment',
   payoffGoodThrough: 'Payoff good through', leadSource: 'Lead source', salesRepName: 'Sales rep', dealDate: 'Deal date',
   deliveryToday: 'Delivery today', outOfState: 'Out of state', appointmentSet: 'Appointment set', walkaroundVideoSent: 'Walkaround video sent',
   receivedAt: 'Received', receivedBy: 'Received by', ssnLast4: 'SSN', consent: 'Credit authorization',
@@ -683,9 +897,17 @@ export const markDead = asyncHandler(async (req: Request, res: Response) => {
     { new: true },
   );
   if (!updated) throw new ApiError(409, 'The deal just changed — refresh and try again.');
+  try { await trackDealDead(updated); } catch (err) { console.error('[deal-desk] approval tracking failed', err); }
+  try {
+    const { recordTurnCarOutcome } = await import('../services/dealDesk/turnCars');
+    await recordTurnCarOutcome(updated, false);
+  } catch (err) {
+    console.error('[deal-desk] turn car dead outcome failed', err);
+  }
   await logEvent(updated, actor, 'marked_dead', { reason, stage: deal.stage });
   await postSystemMessage(updated, `${actor.name} marked the deal Dead. Reason: ${reason}`);
   emitDealChanged(updated, 'dead');
+  noteCustomerStatusChange(updated, { stage: deal.stage, dead: null });
   ok(res, { deal: toDealDetail(updated), permissions: permissionsFor(updated, actor, roles) }, 'Marked Dead');
 });
 
@@ -700,9 +922,11 @@ export const restoreDead = asyncHandler(async (req: Request, res: Response) => {
     { new: true },
   );
   if (!updated) throw new ApiError(409, 'The deal just changed — refresh and try again.');
+  try { await trackDealRestored(updated); } catch (err) { console.error('[deal-desk] approval tracking failed', err); }
   await logEvent(updated, actor, 'restored', { note, deadSince: was.at, deadReason: was.reason, stage: updated.stage });
   await postSystemMessage(updated, `${actor.name} restored the deal to ${STAGE_LABELS[updated.stage as DealStage]}${note ? `. ${note}` : '.'}`);
   emitDealChanged(updated, 'restored');
+  noteCustomerStatusChange(updated, { stage: deal.stage, dead: was });
   ok(res, { deal: toDealDetail(updated), permissions: permissionsFor(updated, actor, roles) }, 'Restored');
 });
 
@@ -717,8 +941,17 @@ export const submitDeal = asyncHandler(async (req: Request, res: Response) => {
     unset: resubmit ? ['needsInfoNote'] : [],
     systemMessage: resubmit ? `${actor.name} updated the deal and sent it back to the queue.` : `${actor.name} submitted Deal #${deal.dealNumber}.`,
   });
-  if (resubmit && deal.reviewer?.id) emitToUser(String(deal.reviewer.id), 'deal:resubmitted', toDealSummary(updated));
-  ok(res, { deal: toDealDetail(updated) }, 'Deal submitted');
+  if (!updated) throw new ApiError(409, 'Someone else just updated this deal. Refresh and try again.');
+  const duplicateStock = await warnDuplicateStock(updated);
+  if (resubmit && deal.reviewer?.id) {
+    emitToUser(
+      String(deal.reviewer.id),
+      'deal:resubmitted',
+      toDealSummary(updated, duplicateStock === undefined ? undefined : { hasDuplicateStock: duplicateStock.length > 0 }),
+    );
+  }
+  queueAutoAdvance(updated?._id);
+  ok(res, { deal: detailOf(updated, duplicateStock) }, 'Deal submitted');
 });
 
 export const pickupDeal = asyncHandler(async (req: Request, res: Response) => {
@@ -826,31 +1059,92 @@ export const releaseHandler = asyncHandler(async (req: Request, res: Response) =
 
 export const changeStage = asyncHandler(async (req: Request, res: Response) => {
   const { deal, actor, roles } = await loadDeal(req);
-  const { to, reason } = z
-    .object({ to: z.enum(['signed', 'funded', 'cancelled', 'structured']), reason: z.string().max(500).optional() })
+  const body = z
+    .object({
+      to: z.enum(['signed', 'funded', 'cancelled', 'structured']),
+      reason: z.string().max(500).optional(),
+      dcDealNumber: z.union([z.string(), z.number()]).optional(),
+      dcDealId: z.union([z.string(), z.number()]).optional(),
+    })
     .parse(req.body || {});
+  const { to, reason } = body;
   const perms = permissionsFor(deal, actor, roles);
   const allowed = (to === 'signed' && perms.markSigned) || (to === 'funded' && perms.markFunded) || (to === 'cancelled' && perms.cancel) || (to === 'structured' && perms.backToStructured);
   if (!allowed) throw new ApiError(403, 'You can’t make that change.');
   if (to === 'cancelled' && !reason) throw new ApiError(400, 'Add a reason for cancelling.');
 
+  const signedSet: Record<string, unknown> = {};
+  let dcDealNumber: number | undefined;
+  if (to === 'signed') {
+    dcDealNumber = parseDcDealNumber(body.dcDealNumber ?? body.dcDealId);
+    signedSet.dcDealNumber = dcDealNumber;
+    signedSet['externalRefs.dealersCloud.dealId'] = String(dcDealNumber);
+    if (deal.dcHandoff) signedSet['dcHandoff.dcDealId'] = String(dcDealNumber);
+  }
+
   const wasInFi = deal.stage === 'in_fi' || deal.stage === 'working';
   const wasOffered = deal.stage === 'offered' ? String(deal.offer?.fmId || '') : '';
   const messages: Record<string, string> = {
-    signed: `${actor.name} marked the deal signed.`,
+    signed: `${actor.name} marked the deal signed${dcDealNumber != null ? ` (DealersCloud #${dcDealNumber})` : ''}.`,
     funded: `${actor.name} marked the deal funded.`,
     cancelled: `${actor.name} cancelled the deal: ${reason}`,
     structured: `${actor.name} pulled the deal back from the F&I queue.`,
   };
   const updated = await transition(deal, to, actor, {
-    set: to === 'cancelled' ? { cancelReason: reason, offer: { round: 1 } } : to === 'structured' ? { offer: { round: 1 }, escalatedAt: null } : {},
+    force: to === 'signed',
+    set: to === 'cancelled' ? { cancelReason: reason, offer: { round: 1 } } : to === 'structured' ? { offer: { round: 1 }, escalatedAt: null } : signedSet,
     action: to,
-    meta: { reason },
+    meta: { reason, ...(dcDealNumber != null ? { dcDealNumber } : {}) },
     systemMessage: messages[to],
   });
   if (wasInFi && (to === 'signed' || to === 'cancelled')) await onLeaveFi(deal);
   if (wasOffered) emitToUser(wasOffered, 'offer:cleared', { dealId: String(deal._id), reason: 'withdrawn' });
   ok(res, { deal: toDealDetail(updated) }, 'Deal updated');
+});
+
+/** Desk reviewers, managers, and admins can move a deal to an earlier stage. */
+export const moveStageBack = asyncHandler(async (req: Request, res: Response) => {
+  const { deal, actor, roles } = await loadDeal(req);
+  if (!canMoveDealBack(roles)) throw new ApiError(403, 'Only a desk reviewer, manager, or admin can move a deal back.');
+  const { reason, to } = z
+    .object({
+      reason: z.string().trim().min(3, 'Say why this deal is moving back.').max(500),
+      to: z.string().trim().optional(),
+    })
+    .parse(req.body || {});
+  const from = deal.stage as DealStage;
+  const target = resolveMoveBackTarget(deal, to);
+  const now = new Date();
+  const set: Record<string, unknown> = {
+    'autoAdvance.manualMoveBack': manualMoveBackRecord({ from, to: target, reason, actor, deal, at: now }),
+  };
+  const unset: string[] = [];
+  let push: Record<string, unknown> | undefined;
+  const offerHolder = from === 'offered' ? String(deal.offer?.fmId || '') : '';
+  if (from === 'picked_up' && target === 'submitted') unset.push('reviewer');
+  if (['ready_for_fi', 'offered', 'working', 'in_fi'].includes(from)) Object.assign(set, { offer: { round: 1 }, escalatedAt: null });
+  if (from === 'offered' && offerHolder) {
+    push = { offerAttempts: { fmId: new Types.ObjectId(offerHolder), fmName: deal.offer?.fmName, offeredAt: deal.offer?.offeredAt, outcome: 'withdrawn', at: now, round: deal.offer?.round || 1 } };
+  }
+  if ((from === 'in_fi' || from === 'working') && !['in_fi', 'working'].includes(target)) unset.push('financeManager');
+
+  const updated = await transition(deal, target, actor, {
+    force: true,
+    set,
+    unset,
+    push,
+    action: 'stepped_back',
+    meta: { reason, from, to: target },
+    systemMessage: `${actor.name} moved the deal back to “${STAGE_LABELS[target]}”: ${reason}`,
+  });
+  if ((from === 'in_fi' || from === 'working') && deal.financeManager?.id && !['in_fi', 'working'].includes(target)) {
+    await decrementFm(String(deal.organizationId), String(deal.financeManager.id));
+    if (String(deal.financeManager.id) !== actor.id) emitToUser(String(deal.financeManager.id), 'deal:unassigned', { deal: toDealSummary(updated), role: 'fm' });
+  }
+  if (from === 'signed') await reattachFm(deal);
+  if (offerHolder) emitToUser(offerHolder, 'offer:cleared', { dealId: String(deal._id), reason: 'withdrawn' });
+  queueAutoAdvance(updated?._id);
+  ok(res, { deal: toDealDetail(updated), permissions: permissionsFor(updated, actor, roles) }, `Moved back to ${STAGE_LABELS[target]}`);
 });
 
 /**
@@ -877,8 +1171,24 @@ export const undoFunded = asyncHandler(async (req: Request, res: Response) => {
 export const revealSsn = asyncHandler(async (req: Request, res: Response) => {
   const { deal, actor, roles } = await loadDeal(req);
   if (!permissionsFor(deal, actor, roles).revealSsn) throw new ApiError(403, 'Not allowed');
+  try {
+    await ensurePiiKeysReady();
+  } catch {
+    throw new ApiError(404, 'Only the last 4 digits are on file.');
+  }
   const withSecret: any = await DealDeskDeal.findById(deal._id).select('+creditApp.ssnEncrypted').lean();
-  const ssn = decryptPii(withSecret?.creditApp?.ssnEncrypted);
+  const stored = withSecret?.creditApp?.ssnEncrypted;
+  const ssn = decryptPii(stored);
+  if (ssn && piiNeedsReencrypt(stored)) {
+    const next = reencryptPii(stored);
+    if (next) {
+      try {
+        await DealDeskDeal.updateOne({ _id: deal._id }, { $set: { 'creditApp.ssnEncrypted': next } });
+      } catch {
+        // Reveal still succeeds if the lazy rewrite fails.
+      }
+    }
+  }
   await logEvent(deal, actor, 'ssn_revealed');
   if (!ssn) throw new ApiError(404, 'Only the last 4 digits are on file.');
   res.setHeader('Cache-Control', 'no-store');
@@ -915,6 +1225,7 @@ export const uploadDocument = asyncHandler(async (req: Request, res: Response) =
   await deal.save();
   await logEvent(deal, actor, 'document_uploaded', { kind, name: file.originalname });
   emitDealChanged(deal, 'document_uploaded');
+  queueAutoAdvance(deal._id);
   ok(res, { deal: toDealDetail(deal) }, 'Document uploaded', 201);
 });
 
@@ -947,6 +1258,7 @@ export const deleteDocument = asyncHandler(async (req: Request, res: Response) =
   deleteDealFile(key).catch(() => {});
   await logEvent(deal, actor, 'document_deleted', { kind: doc.kind, name: doc.name });
   emitDealChanged(deal, 'document_deleted');
+  queueAutoAdvance(deal._id);
   ok(res, { deal: toDealDetail(deal) }, 'Document removed');
 });
 
@@ -983,6 +1295,9 @@ export const listMessages = asyncHandler(async (req: Request, res: Response) => 
 
 export const postMessage = asyncHandler(async (req: Request, res: Response) => {
   const { deal, actor } = await loadDeal(req);
+  // Mentions are optional. A bad or missing list must not reject the message;
+  // the body is the only required field, same as before.
+  const raw = (req.body || {}) as { mentions?: unknown };
   const { body } = z.object({ body: z.string().trim().min(1).max(2000) }).parse(req.body || {});
   const msg = await DealDeskMessage.create({
     organizationId: deal.organizationId,
@@ -994,10 +1309,21 @@ export const postMessage = asyncHandler(async (req: Request, res: Response) => {
   });
   await DealDeskDeal.updateOne({ _id: deal._id }, { $set: { lastActivityAt: new Date() } });
   emitDealMessage(msg);
+  queueAutoAdvance(deal._id);
   // ping the other people on the deal who may not have it open
   const notify = new Set([deal.salesperson?.id, deal.reviewer?.id, deal.financeManager?.id].filter(Boolean).map(String));
   notify.delete(actor.id);
   for (const uid of notify) emitToUser(uid, 'deal:mention', { dealId: String(deal._id), dealNumber: deal.dealNumber, from: actor.name, preview: body.slice(0, 120) });
+  // Loaded after the message is saved. Import and delivery failures stay off
+  // this request so the thread post still returns.
+  void import('../services/dealDesk/mentionPush')
+    .then(({ notifyDealDeskMentions }) => notifyDealDeskMentions({
+      deal,
+      actor,
+      body,
+      mentions: raw.mentions,
+    }))
+    .catch((err) => console.error('[deal-desk] mention push failed', err?.message || err));
   ok(res, { message: toMessageDTO(msg) }, 'Sent', 201);
 });
 
@@ -1258,7 +1584,10 @@ async function activeLenders(orgId: string) {
   return (await DealDeskLender.find({ organizationId: new Types.ObjectId(orgId), active: true }).lean()) as any[];
 }
 
-const presentQuote = (m: { lenderId?: unknown; notes?: unknown }) => ({ ...m, lenderId: m.lenderId ? String(m.lenderId) : undefined, notes: undefined });
+const presentQuote = (m: { lenderId?: unknown; notes?: unknown; rankingVersion?: unknown; rankingRoomMode?: unknown }) => {
+  const { rankingVersion: _version, rankingRoomMode: _mode, ...rest } = m;
+  return { ...rest, lenderId: m.lenderId ? String(m.lenderId) : undefined, notes: undefined };
+};
 
 /** Which lenders would take this deal right now — shown live while the deal is being entered. */
 export const quoteHandler = asyncHandler(async (req: Request, res: Response) => {
@@ -1269,8 +1598,17 @@ export const quoteHandler = asyncHandler(async (req: Request, res: Response) => 
     actor.orgId,
     (await activeLenders(actor.orgId)).filter((l) => Array.isArray(l.tiers) && l.tiers.length),
   );
-  if (!amount || !lenders.length) return ok(res, { matches: [], fitCount: 0, total: lenders.length });
-  const ltv = q.bookValue && q.bookValue > 0 ? Math.round((amount / q.bookValue) * 1000) / 10 : undefined;
+  const bookValue = q.bookValue && q.bookValue > 0 ? q.bookValue : undefined;
+  const ltv = bookValue ? Math.round((amount / bookValue) * 1000) / 10 : undefined;
+  if (!amount || !lenders.length) {
+    const warnings = dealBuilderRankingV2Enabled()
+      ? structuralDealWarnings({
+          bookKnown: !!bookValue,
+          dtiInputsKnown: (q.income || 0) > 0 && (q.monthlyDebt != null || q.housingPayment != null),
+        })
+      : [];
+    return ok(res, { matches: [], fitCount: 0, total: lenders.length, ...(warnings.length ? { warnings } : {}) });
+  }
   const ranked = rankLenders(
     lenders,
     {
@@ -1287,44 +1625,63 @@ export const quoteHandler = asyncHandler(async (req: Request, res: Response) => 
     },
     settings.maxRateMarkup ?? 2,
   );
-  if (!lenderEligibilityEnabled()) {
-    const fits = ranked.filter((m) => m.fit !== 'fail');
-    return ok(res, {
-      matches: fits.slice(0, 6).map((m) => ({ ...m, lenderId: m.lenderId ? String(m.lenderId) : undefined, notes: undefined })),
-      fitCount: fits.length,
-      total: lenders.length,
-      topReasons: fits.length ? [] : [...new Set(ranked.flatMap((m) => m.reasons.slice(0, 1)))].slice(0, 4),
-    });
-  }
-  const facts = readDealFacts(
-    {
-      customer: { address: { state: q.state } },
-      fourSquare: { isFirstTimeBuyer: q.isFirstTimeBuyer, isIndirect: q.isIndirect, signingInPerson: q.signingInPerson, desiredTerm: q.term },
-      creditApp: {
-        employer: q.employer,
-        employmentMonths: q.employmentMonths,
-        residenceMonths: q.residenceMonths,
-        creditHistoryMonths: q.creditHistoryMonths,
-        creditUnionMember: q.creditUnionMember,
-        creditScore: q.score,
+  type QuotedMatch = (typeof ranked)[number] & { eligibility?: { reasons?: string[] }; rankingVersion?: 2 };
+  let kept: QuotedMatch[] = ranked;
+  let blocked: QuotedMatch[] = [];
+  const rulesOn = lenderEligibilityEnabled();
+  if (rulesOn) {
+    const facts = readDealFacts(
+      {
+        customer: { address: { state: q.state } },
+        fourSquare: { isFirstTimeBuyer: q.isFirstTimeBuyer, isIndirect: q.isIndirect, signingInPerson: q.signingInPerson, desiredTerm: q.term },
+        creditApp: {
+          employer: q.employer,
+          employmentMonths: q.employmentMonths,
+          residenceMonths: q.residenceMonths,
+          creditHistoryMonths: q.creditHistoryMonths,
+          creditUnionMember: q.creditUnionMember,
+          creditScore: q.score,
+        },
+        vehicle: { mileage: q.mileage, year: q.vehicleYear },
       },
-      vehicle: { mileage: q.mileage, year: q.vehicleYear },
-    },
-    { ltv, term: q.term },
-  );
-  const split = applyLenderEligibility(ranked, lenders, facts, {
-    dealershipState: settings.dealershipState || 'UT',
-    staleDays: settings.lenderRuleStaleDays || 90,
-  });
-  const fits = split.kept.filter((m) => m.fit !== 'fail');
+      { ltv, term: q.term },
+    );
+    const split = applyLenderEligibility(ranked, lenders, facts, {
+      dealershipState: settings.dealershipState || 'UT',
+      staleDays: settings.lenderRuleStaleDays || 90,
+    });
+    kept = split.kept;
+    blocked = split.doesntQualify;
+  }
+  let warnings: { code: string; message: string }[] = [];
+  if (dealBuilderRankingV2Enabled()) {
+    const applied = applyDealBuilderRanking({
+      matches: kept,
+      doesntQualify: blocked,
+      lenders,
+      bookValue,
+      dealLtv: ltv ?? null,
+      amountBeforeBackend: amount,
+      dtiInputsKnown: (q.income || 0) > 0 && (q.monthlyDebt != null || q.housingPayment != null),
+      useLenderRules: rulesOn,
+    });
+    kept = applied.matches;
+    blocked = applied.doesntQualify;
+    warnings = applied.warnings;
+  }
+  const ordered = await orderMatchesByTrackRecord(actor.orgId, kept, ltv);
+  const orderedBlocked = await orderMatchesByTrackRecord(actor.orgId, blocked, ltv, false);
+  const fits = ordered.filter((m) => m.fit !== 'fail');
+  const topReasons = fits.length
+    ? []
+    : [...new Set([...ordered.flatMap((m) => (m.reasons || []).slice(0, 1)), ...orderedBlocked.flatMap((m) => (m.eligibility?.reasons || m.reasons || []).slice(0, 1))])].slice(0, 4);
   ok(res, {
     matches: fits.slice(0, 6).map(presentQuote),
     fitCount: fits.length,
     total: lenders.length,
-    doesntQualify: split.doesntQualify.map(presentQuote),
-    topReasons: fits.length
-      ? []
-      : [...new Set([...split.kept.flatMap((m) => m.reasons.slice(0, 1)), ...split.doesntQualify.flatMap((m) => (m.eligibility?.reasons || []).slice(0, 1))])].slice(0, 4),
+    topReasons,
+    ...(warnings.length ? { warnings } : {}),
+    ...(rulesOn || orderedBlocked.length ? { doesntQualify: orderedBlocked.map(presentQuote) } : {}),
   });
 });
 
@@ -1410,6 +1767,7 @@ export const selectLenderHandler = asyncHandler(async (req: Request, res: Respon
     const updated = await DealDeskDeal.findOneAndUpdate({ _id: deal._id }, { $unset: { selectedLender: '' }, $set: { lastActivityAt: new Date() } }, { new: true });
     await logEvent(deal, actor, 'lender_cleared');
     emitDealChanged(updated, 'lender_selected');
+    queueAutoAdvance(updated?._id);
     return ok(res, { deal: toDealDetail(updated) }, 'Lender choice cleared');
   }
 
@@ -1429,6 +1787,7 @@ export const selectLenderHandler = asyncHandler(async (req: Request, res: Respon
     `${actor.name} chose ${match.name}${match.tierLabel ? ` (${match.tierLabel})` : ''} — ${match.rate}% for ${match.term} mo, about $${Math.round(match.payment || 0).toLocaleString()}/mo${body.note ? ` — ${body.note}` : ''}.`,
   );
   emitDealChanged(updated, 'lender_selected');
+  queueAutoAdvance(updated?._id);
   ok(res, { deal: toDealDetail(updated) }, `${match.name} selected`);
 });
 
@@ -1452,7 +1811,10 @@ export const backStepHandler = asyncHandler(async (req: Request, res: Response) 
   if (from === 'in_fi' || from === 'working') unset.push('financeManager');
 
   const updated = await transition(deal, to, actor, {
-    set,
+    set: {
+      ...set,
+      'autoAdvance.manualMoveBack': manualMoveBackRecord({ from, to, reason, actor, deal }),
+    },
     unset,
     push,
     action: 'stepped_back',
@@ -1466,6 +1828,7 @@ export const backStepHandler = asyncHandler(async (req: Request, res: Response) 
   if (from === 'signed') await reattachFm(deal);
   if (offerHolder) emitToUser(offerHolder, 'offer:cleared', { dealId: String(deal._id), reason: 'withdrawn' });
   if (from === 'picked_up' && deal.reviewer?.id && String(deal.reviewer.id) !== actor.id) emitToUser(String(deal.reviewer.id), 'deal:unassigned', { deal: toDealSummary(updated), role: 'reviewer' });
+  queueAutoAdvance(updated?._id);
   ok(res, { deal: toDealDetail(updated), permissions: permissionsFor(updated, actor, roles) }, `Moved back to ${STAGE_LABELS[to]}`);
 });
 
@@ -1486,6 +1849,49 @@ export const summaryPdfHandler = asyncHandler(async (req: Request, res: Response
   res.setHeader('Content-Disposition', `${req.query.inline ? 'inline' : 'attachment'}; filename="deal-${deal.dealNumber}-summary.pdf"`);
   res.setHeader('Cache-Control', 'no-store');
   res.end(pdf);
+});
+
+function canHoldAuto(deal: any, actor: any, roles: any) {
+  if (roles.isManager || roles.isReviewer || roles.isFm) return true;
+  return String(deal.salesperson?.id || '') === actor.id || String(deal.createdBy?.id || '') === actor.id;
+}
+
+export const getAutoAdvance = asyncHandler(async (req: Request, res: Response) => {
+  const { deal } = await loadDeal(req);
+  const { autoAdvancePayload } = await import('../services/dealDesk/autoAdvance');
+  ok(res, autoAdvancePayload(deal));
+});
+
+export const pauseAutoAdvance = asyncHandler(async (req: Request, res: Response) => {
+  const { deal, actor, roles } = await loadDeal(req);
+  if (!canHoldAuto(deal, actor, roles)) throw new ApiError(403, 'You can’t pause auto-advance on this deal.');
+  deal.set('autoAdvance.paused', true);
+  deal.set('autoAdvance.pausedAt', new Date());
+  deal.set('autoAdvance.pausedBy', { id: new Types.ObjectId(actor.id), name: actor.name });
+  deal.set('autoAdvance.status', 'paused');
+  deal.lastActivityAt = new Date();
+  await deal.save();
+  await logEvent(deal, actor, 'auto_advance_paused');
+  await postSystemMessage(deal, `${actor.name} paused auto-advance.`);
+  emitDealChanged(deal, 'auto_advance_paused');
+  const { autoAdvancePayload } = await import('../services/dealDesk/autoAdvance');
+  ok(res, autoAdvancePayload(deal), 'Auto-advance paused');
+});
+
+export const resumeAutoAdvance = asyncHandler(async (req: Request, res: Response) => {
+  const { deal, actor, roles } = await loadDeal(req);
+  if (!canHoldAuto(deal, actor, roles)) throw new ApiError(403, 'You can’t resume auto-advance on this deal.');
+  deal.set('autoAdvance.paused', false);
+  deal.set('autoAdvance.resumedAt', new Date());
+  deal.set('autoAdvance.status', 'waiting');
+  deal.lastActivityAt = new Date();
+  await deal.save();
+  await logEvent(deal, actor, 'auto_advance_resumed');
+  await postSystemMessage(deal, `${actor.name} resumed auto-advance.`);
+  emitDealChanged(deal, 'auto_advance_resumed');
+  queueAutoAdvance(deal._id);
+  const { autoAdvancePayload } = await import('../services/dealDesk/autoAdvance');
+  ok(res, autoAdvancePayload(deal), 'Auto-advance resumed');
 });
 
 export const _internal = { buildDealSet, submitProblems, permissionsFor, postSystemMessage };

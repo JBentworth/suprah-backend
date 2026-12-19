@@ -1,8 +1,10 @@
+import { isPurchaseContract } from './flags';
+
 /**
  * Deal Desk — shared constants.
  *
  * One stage machine for every deal, whatever its source (Supra New Deal
- * channel, website widget, CRM). Every stage change is timestamped in
+ * channel, website widget, CRM, DealersCloud credit app). Every stage change is timestamped in
  * deal.stageHistory, which is what the Deal Queue metrics are built on.
  */
 
@@ -25,7 +27,7 @@ export const DEAL_STAGES = [
 
 export type DealStage = (typeof DEAL_STAGES)[number];
 
-export const DEAL_SOURCES = ['supra', 'web', 'crm'] as const;
+export const DEAL_SOURCES = ['supra', 'web', 'crm', 'dealerscloud'] as const;
 export type DealSource = (typeof DEAL_SOURCES)[number];
 
 export const STAGE_LABELS: Record<DealStage, string> = {
@@ -93,6 +95,15 @@ export const OPEN_STAGES: DealStage[] = [
 
 export const CLOSED_STAGES: DealStage[] = ['signed', 'funded', 'cancelled'];
 
+/**
+ * Deals that still hold a stock number. Funded and cancelled have released
+ * the car. Draft and signed still hold it, so this is wider than OPEN_STAGES.
+ * Dead is not a stage: callers also require `dead.at` to be empty.
+ */
+export const STOCK_HOLDING_STAGES: DealStage[] = DEAL_STAGES.filter(
+  (stage) => stage !== 'funded' && stage !== 'cancelled',
+);
+
 /** Default target minutes per stage (green until target, amber to 2×, red after). */
 export const DEFAULT_SLA_MINUTES: Partial<Record<DealStage, number>> = {
   submitted: 10,
@@ -113,6 +124,7 @@ export const DOCUMENT_KINDS = [
   'proof_income',
   'proof_residence',
   'insurance',
+  'references',
   'trade_title',
   'other',
 ] as const;
@@ -131,10 +143,17 @@ export function isCashDeal(d: { fourSquare?: { purchaseType?: string } | null } 
   return d?.fourSquare?.purchaseType === 'cash';
 }
 export function requiredDocsFor(d: { fourSquare?: { purchaseType?: string } | null } | null | undefined): DealDocumentKind[] {
-  return isCashDeal(d) ? REQUIRED_DOCUMENTS_CASH : REQUIRED_DOCUMENTS;
+  // Purchase contracts need the license only, same as cash, and only while
+  // DEAL_DESK_PURCHASE_CONTRACT is on. With the flag off that type is not
+  // recognized and the finance packet stays required.
+  if (isCashDeal(d) || isPurchaseContract(d)) return REQUIRED_DOCUMENTS_CASH;
+  return REQUIRED_DOCUMENTS;
 }
 
 export const DEFAULT_ACCEPT_WINDOW_SECONDS = 300;
+
+/** How often the desk looks for deals that can move themselves forward. */
+export const AUTO_ADVANCE_SWEEP_MS = 10 * 60 * 1000;
 
 export const CONSENT_TEXT =
   'I authorize the dealership and its lending partners to obtain my credit report and verify the information in this application for the purpose of evaluating my request for vehicle financing.';

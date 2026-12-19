@@ -93,6 +93,25 @@ export interface ILead extends Document {
 
   source: string;
 
+  /** DealersCloud prospect id for a credit application, used to avoid duplicate deals. */
+  externalRefs?: {
+    dealersCloud?: {
+      id?: string;
+      source?: string;
+      provider?: string;
+      leadType?: string;
+    };
+  };
+
+  /** Other people named on a credit application. Contact details only — no SSN, DOB, or income. */
+  coApplicants?: Array<{
+    firstName?: string;
+    lastName?: string;
+    email?: string;
+    phone?: string;
+    relationship?: string;
+  }>;
+
   /** Constrained at the DB layer to LEAD_STATUS_VALUES (constants/leadStatus.ts). */
   status: string;
 
@@ -440,6 +459,31 @@ const LeadSchema: Schema<ILead> = new Schema<ILead>(
     source: {
       type: String,
       default: 'Email',
+    },
+
+    externalRefs: {
+      dealersCloud: {
+        id: { type: String, trim: true },
+        source: { type: String, trim: true },
+        provider: { type: String, trim: true },
+        leadType: { type: String, trim: true },
+      },
+    },
+
+    coApplicants: {
+      type: [
+        new mongoose.Schema(
+          {
+            firstName: { type: String, trim: true },
+            lastName: { type: String, trim: true },
+            email: { type: String, trim: true },
+            phone: { type: String, trim: true },
+            relationship: { type: String, trim: true },
+          },
+          { _id: false },
+        ),
+      ],
+      default: undefined,
     },
 
     status: {
@@ -812,6 +856,16 @@ LeadSchema.index({
   createdAt: -1,
 });
 
+// Same partial unique index as deals: leads without a string id are not in it.
+LeadSchema.index(
+  { organizationId: 1, 'externalRefs.dealersCloud.id': 1 },
+  {
+    unique: true,
+    partialFilterExpression: { 'externalRefs.dealersCloud.id': { $type: 'string' } },
+    name: 'lead_org_dealerscloud_id_unique',
+  },
+);
+
 LeadSchema.index(
   { organizationId: 1, ingestionFingerprint: 1 },
   {
@@ -889,6 +943,18 @@ LeadSchema.index(
 LeadSchema.index(
   { organizationId: 1, 'combinedInto.leadId': 1 },
   { partialFilterExpression: { 'combinedInto.leadId': { $exists: true } }, name: 'lead_org_combined_into' },
+);
+LeadSchema.index(
+  { organizationId: 1, vehicleId: 1 },
+  { partialFilterExpression: { vehicleId: { $type: 'objectId' } }, name: 'lead_org_vehicle_id' },
+);
+LeadSchema.index(
+  { organizationId: 1, 'vehicle.vin': 1 },
+  { name: 'lead_org_vehicle_vin' },
+);
+LeadSchema.index(
+  { organizationId: 1, 'vehicle.stock': 1 },
+  { name: 'lead_org_vehicle_stock' },
 );
 
 for (const { collection, key, name } of CUSTOMER_IDENTITY_INDEXES) {

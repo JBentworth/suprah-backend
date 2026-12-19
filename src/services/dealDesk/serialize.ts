@@ -3,7 +3,16 @@
  * never leave the server.
  */
 import { STAGE_LABELS } from './constants';
+import { creditAppReceived, missingItems } from './completeness';
+import { dealersCloudDetailRef, toDcHandoffDTO } from '../dealDeskDcHandoff.service';
+import { autoAdvanceStatus, currentHold, historyOf, signingOf } from './autoAdvanceDecision';
+import { storedHold } from './autoAdvanceHolds';
+import { alternativesEnabled, approvalTrackingEnabled, autoAdvanceEnabled, autoAdvanceMinReadiness, dcHandoffEnabled, isPurchaseContract, multiTradeEnabled, purchaseContractEnabled, turnCarsCustomerLinkEnabled, turnCarsEnabled, vehicleSoldGuardEnabled } from './flags';
+import { soldVehicleDto, unresolvedVehicleSold } from './vehicleSoldFlag';
 import { maskSsn } from './pii';
+import { tradeCredit, tradeTotals, type DealTrade } from './trades';
+import { duplicateStockWarningEnabled } from './duplicateStock';
+import type { DuplicateStockHit } from './duplicateStock';
 
 const idOf = (v: any) => (v ? String(v) : undefined);
 
@@ -20,6 +29,13 @@ export function vehicleLabel(v: any): string {
 
 export function customerName(c: any): string {
   return [c?.firstName, c?.lastName].filter(Boolean).join(' ').trim() || 'Unnamed customer';
+}
+
+/** Drop the internal stock key so deal payloads stay the same shape. */
+function publicVehicle(vehicle: any) {
+  if (!vehicle || typeof vehicle !== 'object' || !('stockKey' in vehicle)) return vehicle || {};
+  const { stockKey: _hidden, ...rest } = vehicle;
+  return rest;
 }
 
 /** Compact shape for queue lists, boards and socket broadcasts. */
@@ -40,7 +56,108 @@ export function stageLabelOf(stage: string, closedAs?: string | null): string {
   return STAGE_LABELS[stage as keyof typeof STAGE_LABELS] || stage || '';
 }
 
-export function toDealSummary(d: any) {
+function finiteOrNull(value: unknown): number | null {
+  const n = typeof value === 'string' ? Number(value) : (value as number);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** One trade, shaped for the queue, the workspace, and deal:upsert. */
+export function tradeDTO(t: DealTrade, index: number) {
+  return {
+    id: t._id ? String(t._id) : null,
+    index,
+    label: vehicleLabel(t),
+    vin: t.vin || null,
+    year: t.year ?? null,
+    make: t.make || null,
+    model: t.model || null,
+    trim: t.trim || null,
+    color: t.color || null,
+    mileage: t.mileage ?? null,
+    acv: t.acv ?? null,
+    allowance: t.allowance ?? null,
+    /** Number added into the trade total: allowance when set, otherwise ACV. */
+    value: tradeCredit(t),
+    desiredValue: t.desiredValue ?? null,
+    payoff: t.payoff ?? null,
+    payoffPerDiem: t.payoffPerDiem ?? null,
+    payoffGoodThrough: t.payoffGoodThrough || null,
+    lienholder: t.lienholder || null,
+  };
+}
+
+/**
+ * Extra summary fields. Empty object while the flags are off, so the keys
+ * are absent and existing clients see the same payload they do today.
+ */
+function flagFields(d: any): Record<string, unknown> {
+  const extra: Record<string, unknown> = {};
+  if (multiTradeEnabled()) {
+    const totals = tradeTotals(d);
+    extra.trades = totals.trades.map(tradeDTO);
+    extra.tradeCount = totals.count;
+    extra.tradeValue = totals.allowance;
+    extra.tradePayoff = totals.payoff;
+    extra.netTradeEquity = totals.net;
+  }
+  if (isPurchaseContract(d)) {
+    const fs = d.fourSquare || {};
+    extra.contract = {
+      rate: finiteOrNull(fs.rate),
+      term: finiteOrNull(fs.term),
+      monthlyPayment: finiteOrNull(fs.monthlyPayment),
+      downPayment: finiteOrNull(fs.downPayment),
+      amountFinanced: finiteOrNull(d.analysis?.amountFinanced),
+    };
+  }
+  if (approvalTrackingEnabled()) extra.outcomePending = d.outcomePending === true;
+  if (vehicleSoldGuardEnabled()) extra.vehicleSold = unresolvedVehicleSold(d) ? soldVehicleDto(d.vehicleSold) : d.vehicleSold?.resolvedAt ? soldVehicleDto(d.vehicleSold) : null;
+  if (turnCarsEnabled() && d.turnCar) {
+    extra.turnCar = {
+      originalVehicle: d.turnCar.originalVehicle || null,
+      chosenVehicleId: d.turnCar.chosenVehicleId || null,
+      optionsCount: d.turnCar.optionsCount ?? 0,
+      chosenAt: d.turnCar.chosenAt || null,
+      chosenBy: personDTO(d.turnCar.chosenBy),
+      source: d.turnCar.source || null,
+      sold: d.turnCar.sold ?? null,
+    };
+  }
+  if (turnCarsEnabled() && d.customerPick?.vehicleId) extra.customerPick = { vehicleId: d.customerPick.vehicleId, at: d.customerPick.at || null };
+  if (turnCarsCustomerLinkEnabled() && d.turnCarsLink?.createdAt) {
+    extra.turnCarsLink = {
+      active: !d.turnCarsLink.revokedAt && d.turnCarsLink.expiresAt && new Date(d.turnCarsLink.expiresAt).getTime() > Date.now(),
+      expiresAt: d.turnCarsLink.expiresAt || null,
+      revokedAt: d.turnCarsLink.revokedAt || null,
+      showRates: !!d.turnCarsLink.showRates,
+      showCreditDetails: !!d.turnCarsLink.showCreditDetails,
+      views: d.turnCarsLink.views || 0,
+      firstViewedAt: d.turnCarsLink.firstViewedAt || null,
+      lastViewedAt: d.turnCarsLink.lastViewedAt || null,
+      shareMethod: d.turnCarsLink.shareMethod || null,
+      sharedAt: d.turnCarsLink.sharedAt || null,
+      version: d.turnCarsLink.version || 1,
+      updatedAt: d.turnCarsLink.updatedAt || d.turnCarsLink.createdAt || null,
+    };
+  }
+  return extra;
+}
+
+function exposedTradeIn(tradeIn: any) {
+  const src = tradeIn || {};
+  if (multiTradeEnabled() || src.acv === undefined) return src;
+  const { acv: _acv, ...rest } = src;
+  return rest;
+}
+
+function exposedFourSquare(fourSquare: any) {
+  const src = fourSquare || {};
+  if (purchaseContractEnabled() || (src.rate === undefined && src.term === undefined && src.monthlyPayment === undefined)) return src;
+  const { rate: _rate, term: _term, monthlyPayment: _monthlyPayment, ...rest } = src;
+  return rest;
+}
+
+export function toDealSummary(d: any, options?: { hasDuplicateStock?: boolean }) {
   const best = (d.lenderMatches || []).find((m: any) => m.fit !== 'fail');
   const cash = d.fourSquare?.purchaseType === 'cash';
   const flags = d.analysis?.flags || [];
@@ -48,6 +165,10 @@ export function toDealSummary(d: any) {
     id: String(d._id),
     dealNumber: d.dealNumber,
     source: d.source,
+    /** True for a DealersCloud lead or a credit-application source. Drives the "Credit app received" badge. */
+    creditAppReceived: creditAppReceived(d),
+    /** Gaps still open on this deal. Each entry leaves the list once that item is saved. */
+    missingItems: missingItems(d),
     stage: d.stage,
     stageLabel: stageLabelOf(d.stage, d.closedAs),
     closedAs: d.closedAs || null,
@@ -83,21 +204,106 @@ export function toDealSummary(d: any) {
     createdAt: d.createdAt,
     updatedAt: d.updatedAt,
     lastActivityAt: d.lastActivityAt,
+    ...autoAdvanceFields(d),
+    ...autoAdvanceHoldFields(d),
+    ...alternativesFields(d),
+    ...flagFields(d),
+    ...(duplicateStockWarningEnabled() && options && 'hasDuplicateStock' in options
+      ? { hasDuplicateStock: !!options.hasDuplicateStock }
+      : {}),
+  };
+}
+
+function autoAdvanceFields(d: any): Record<string, unknown> {
+  if (!autoAdvanceEnabled()) return {};
+  const view = autoAdvanceStatus(d, { minReadiness: autoAdvanceMinReadiness() });
+  return {
+    autoAdvance: {
+      enabled: view.enabled,
+      paused: view.paused,
+      status: view.status,
+      label: view.label,
+      waitingOn: view.waitingOn,
+    },
+  };
+}
+
+function autoAdvanceHoldFields(d: any): Record<string, unknown> {
+  const live = autoAdvanceEnabled() ? currentHold(d) : storedHold(d);
+  const hold = live || storedHold(d);
+  const extra: Record<string, unknown> = { autoAdvanceHold: hold };
+  if (d?.dcDealNumber != null) extra.dcDealNumber = d.dcDealNumber;
+  else if (d?.externalRefs?.dealersCloud?.dealId && /^\d+$/.test(String(d.externalRefs.dealersCloud.dealId))) {
+    extra.dcDealNumber = Number(d.externalRefs.dealersCloud.dealId);
+  } else extra.dcDealNumber = d?.dcDealNumber ?? null;
+  return extra;
+}
+
+function alternativesFields(d: any): Record<string, unknown> {
+  if (!alternativesEnabled()) return {};
+  const stored = d?.alternatives || {};
+  return {
+    alternatives: {
+      generatedAt: stored.generatedAt || null,
+      reasons: stored.reasons || [],
+      inputs: stored.inputs || null,
+      options: (stored.options || []).map((option: any) => ({
+        rank: option.rank,
+        kind: option.kind,
+        generatedAt: option.generatedAt || stored.generatedAt || null,
+        inputs: option.inputs || stored.inputs || null,
+        lenderId: option.lenderId || null,
+        lender: option.lender || null,
+        term: option.term ?? null,
+        rate: option.rate ?? null,
+        payment: option.payment ?? null,
+        down: option.down ?? null,
+        ltv: option.ltv ?? null,
+        amountFinanced: option.amountFinanced ?? null,
+        approvalOdds: option.approvalOdds ?? null,
+        gross: option.gross ?? null,
+        changed: option.changed || '',
+        needsCoSigner: !!option.needsCoSigner,
+        vehicle: option.vehicle && (option.vehicle.stockNumber || option.vehicle.year || option.vehicle.make || option.vehicle.model)
+          ? {
+              stockNumber: option.vehicle.stockNumber || null,
+              year: option.vehicle.year ?? null,
+              make: option.vehicle.make || null,
+              model: option.vehicle.model || null,
+              price: option.vehicle.price ?? null,
+              bodyStyle: option.vehicle.bodyStyle || null,
+            }
+          : null,
+      })),
+    },
   };
 }
 
 /** Full deal for the workspace page. */
-export function toDealDetail(d: any) {
+export function toDealDetail(d: any, options?: { duplicateStock?: DuplicateStockHit[]; approval?: { currentPrediction?: unknown; outcome?: unknown } | null }) {
   const plain = typeof d.toObject === 'function' ? d.toObject() : d;
   const { ssnEncrypted: _drop, ...creditApp } = plain.creditApp || {};
+  const showDuplicates = duplicateStockWarningEnabled() && !!options && Array.isArray(options.duplicateStock);
   return {
-    ...toDealSummary(plain),
+    ...toDealSummary(plain, showDuplicates ? { hasDuplicateStock: options!.duplicateStock!.length > 0 } : undefined),
+    ...(autoAdvanceEnabled()
+      ? {
+          autoAdvance: {
+            ...autoAdvanceFields(plain).autoAdvance as object,
+            blockers: autoAdvanceStatus(plain, { minReadiness: autoAdvanceMinReadiness() }).blockers,
+            history: historyOf(plain),
+            signingText: signingOf(plain),
+            hold: currentHold(plain) || storedHold(plain),
+            manualMoveBack: plain.autoAdvance?.manualMoveBack || null,
+          },
+        }
+      : {}),
     worksheet: plain.worksheet || {},
     customer: plain.customer || {},
     coBuyer: plain.coBuyer || {},
-    vehicle: plain.vehicle || {},
-    tradeIn: plain.tradeIn || {},
-    fourSquare: plain.fourSquare || {},
+    vehicle: publicVehicle(plain.vehicle),
+    tradeIn: exposedTradeIn(plain.tradeIn),
+    fourSquare: exposedFourSquare(plain.fourSquare),
     creditApp: { ...creditApp, ssnMasked: maskSsn(creditApp.ssnLast4), hasFullSsn: !!_drop },
     documents: (plain.documents || []).map((doc: any) => ({
       id: String(doc._id),
@@ -136,9 +342,17 @@ export function toDealDetail(d: any) {
     offerAttempts: (plain.offerAttempts || []).map((a: any) => ({ ...a, fmId: idOf(a.fmId) })),
     timestamps: plain.timestamps || {},
     needsInfoNote: plain.needsInfoNote,
+    needsInfoItems: plain.needsInfoItems || [],
+    priceRequest: plain.priceRequest || null,
+    dcDealNumber: plain.dcDealNumber ?? (plain.externalRefs?.dealersCloud?.dealId && /^\d+$/.test(String(plain.externalRefs.dealersCloud.dealId)) ? Number(plain.externalRefs.dealersCloud.dealId) : null),
+    autoAdvanceHold: currentHold(plain) || storedHold(plain),
     cancelReason: plain.cancelReason,
     declineReason: plain.declineReason || undefined,
     depositRequested: !!plain.depositRequested,
+    ...(showDuplicates ? { duplicateStock: options!.duplicateStock } : {}),
+    ...(approvalTrackingEnabled()
+      ? { currentPrediction: options?.approval?.currentPrediction ?? null, outcome: options?.approval?.outcome ?? null }
+      : {}),
     deposit: plain.deposit
       ? {
           amount: plain.deposit.amount ?? undefined,
@@ -148,6 +362,16 @@ export function toDealDetail(d: any) {
           receivedBy: personDTO(plain.deposit.receivedBy),
         }
       : null,
+    ...dcHandoffDetail(plain),
+  };
+}
+
+/** Present only while DEAL_DESK_DC_HANDOFF is on. The snapshot was frozen without SSN, DOB, or income. */
+function dcHandoffDetail(d: any): Record<string, unknown> {
+  if (!dcHandoffEnabled()) return {};
+  return {
+    dcHandoff: toDcHandoffDTO(d.dcHandoff),
+    externalRefs: { dealersCloud: dealersCloudDetailRef(d.externalRefs) },
   };
 }
 

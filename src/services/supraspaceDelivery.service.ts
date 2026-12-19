@@ -1,5 +1,6 @@
 import SupraSpaceMessage from '../models/SupraSpaceMessage.model';
 import { ApiError } from '../utils/ApiError';
+import { queueAgentWebhookForMessage } from './supraspaceAgentWebhook.service';
 
 export function validateClientMessageId(value: unknown): string | undefined {
   if (value === undefined || value === null || value === '') return undefined;
@@ -22,6 +23,11 @@ export async function createSupraSpaceMessageOnce(data: Record<string, unknown>,
   if (existing) return existing;
   try {
     const message = await SupraSpaceMessage.create({ ...data, ...(clientMessageId ? { _id: clientMessageId } : {}) });
+    try {
+      queueAgentWebhookForMessage(message);
+    } catch {
+      // Delivery must succeed even if webhook queueing fails.
+    }
     return { message, created: true };
   } catch (error) {
     if (clientMessageId && (error as { code?: number }).code === 11000) {

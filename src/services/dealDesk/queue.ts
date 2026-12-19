@@ -11,8 +11,12 @@ import { Types } from 'mongoose';
 import DealDeskDeal, { IDealDeskDeal } from '../../models/DealDeskDeal.model';
 import { DealDeskEvent, DealDeskMessage } from '../../models/DealDeskSupport.model';
 import { ApiError } from '../../utils/ApiError';
+import { assertFiAdvance } from './completeness';
 import { DealStage, STAGE_LABELS, STAGE_TRANSITIONS } from './constants';
 import { emitDealChanged, emitDealMessage } from './realtime';
+import { trackApprovalTransition } from './approvalAccuracy.service';
+import { shouldClearManualMoveBack } from './stageMoves';
+import { noteCustomerStatusChange } from './customerStatusNotify';
 import type { Actor } from './access';
 
 export interface TransitionOptions {
@@ -50,6 +54,13 @@ function getPath(obj: any, path: string) {
   return path.split('.').reduce((o, k) => (o == null ? o : o[k]), obj);
 }
 
+/** CRM ids are 24 hex characters. System actors such as auto-advance are not. */
+function actorObjectId(actor: { id?: string } | null | undefined): Types.ObjectId | undefined {
+  const id = actor?.id;
+  if (typeof id !== 'string' || !/^[a-f0-9]{24}$/i.test(id)) return undefined;
+  return new Types.ObjectId(id);
+}
+
 export async function transition(
   dealOrId: IDealDeskDeal | string | Types.ObjectId,
   to: DealStage,
@@ -72,6 +83,15 @@ export async function transition(
     if (opts.quietConflict) return null;
     throw new ApiError(409, `This deal is "${STAGE_LABELS[from]}" and can't move to "${STAGE_LABELS[to]}".`);
   }
+  if (to === 'ready_for_fi' || to === 'in_fi') {
+    const { assertFiNotBlockedBySoldVehicle } = await import('./vehicleSoldGuard');
+    assertFiNotBlockedBySoldVehicle(deal, to);
+  }
+  // Forward moves into Structured / Ready for F&I / In F&I need the packet.
+  // A step back (Ready for F&I → Structured, In F&I → Structured) does not.
+  // Pending $set paths count, so the Deal Builder can fill fields from documents
+  // in the same transition that tries to structure the deal.
+  assertFiAdvance(deal, from, to, opts.set);
 
   const now = new Date();
   const history = (deal.stageHistory || []).map((h: any) => (typeof h.toObject === 'function' ? h.toObject() : { ...h }));
@@ -83,8 +103,8 @@ export async function transition(
   history.push({
     stage: to,
     enteredAt: now,
-    actorId: actor ? new Types.ObjectId(actor.id) : undefined,
-    actorName: actor ? actor.name : 'System',
+    actorId: actorObjectId(actor),
+    actorName: actor?.name || 'System',
   });
 
   const $set: Record<string, unknown> = {
@@ -96,6 +116,9 @@ export async function transition(
   };
   const milestone = MILESTONE[to];
   if (milestone && (!milestone.firstOnly || !getPath(deal, milestone.field))) $set[milestone.field] = now;
+  if (shouldClearManualMoveBack(from, to, actor?.id) && (deal as any).autoAdvance?.manualMoveBack?.at && !(deal as any).autoAdvance?.manualMoveBack?.clearedAt) {
+    $set['autoAdvance.manualMoveBack.clearedAt'] = now;
+  }
 
   const update: Record<string, unknown> = { $set };
   const $unset: Record<string, ''> = { slaNotifiedStage: '' };
@@ -114,11 +137,17 @@ export async function transition(
     throw new ApiError(409, 'Someone else just updated this deal. Refresh and try again.');
   }
 
+  try {
+    await trackApprovalTransition({ deal: updated, from, to, actor, override: !!opts.meta?.override });
+  } catch (err) {
+    console.error('[deal-desk] approval tracking failed', err);
+  }
+
   await DealDeskEvent.create({
     organizationId: updated.organizationId,
     dealId: updated._id,
     action: opts.action || 'stage_changed',
-    actorId: actor ? new Types.ObjectId(actor.id) : undefined,
+    actorId: actorObjectId(actor),
     actorName: actor?.name || 'System',
     from,
     to,
@@ -128,6 +157,15 @@ export async function transition(
   if (opts.systemMessage) await postSystemMessage(updated, opts.systemMessage);
 
   emitDealChanged(updated, opts.action || 'stage_changed');
+  noteCustomerStatusChange(updated, { stage: from, dead: (deal as any).dead || null });
+  if (to === 'signed' || to === 'funded') {
+    import('./vehicleSoldGuard')
+      .then(({ propagateSoldFromDeal }) => propagateSoldFromDeal(updated))
+      .catch((err) => console.error('[deal-desk] vehicle sold propagate failed', err));
+    import('./turnCars')
+      .then(({ recordTurnCarOutcome }) => recordTurnCarOutcome(updated, true))
+      .catch((err) => console.error('[deal-desk] turn car outcome failed', err));
+  }
   return updated;
 }
 
@@ -153,7 +191,7 @@ export async function logEvent(deal: any, actor: Actor | null, action: string, m
     organizationId: deal.organizationId,
     dealId: deal._id,
     action,
-    actorId: actor ? new Types.ObjectId(actor.id) : undefined,
+    actorId: actorObjectId(actor),
     actorName: actor?.name || 'System',
     meta,
   }).catch((err: unknown) => console.error('[deal-desk] audit write failed', err));

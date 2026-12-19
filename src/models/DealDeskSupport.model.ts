@@ -211,7 +211,7 @@ export interface IDealDeskLenderRule extends Document {
     at: Date;
     actorId?: Types.ObjectId | null;
     actorName?: string | null;
-    action: 'seeded' | 'proposed' | 'approved' | 'rejected' | 'expired' | 'verified';
+    action: 'seeded' | 'proposed' | 'approved' | 'rejected' | 'expired' | 'verified' | 'needs_review' | 'review_cleared';
     reason: string;
     before?: Record<string, unknown> | null;
     after?: Record<string, unknown> | null;
@@ -229,9 +229,14 @@ export interface IDealDeskLenderRule extends Document {
   minScore?: number;
   maxTerm?: number;
   maxLtv?: number;
+  maxDti?: number | null;
   maxMileage?: number;
   minModelYear?: number;
   updatedBy?: Types.ObjectId;
+  /** Set when a miss or counter used this rule. Cleared by verify or review-clear. Does not change the rule body. */
+  needsReview?: boolean;
+  reviewReason?: string | null;
+  reviewDealId?: Types.ObjectId | null;
 }
 
 const DealDeskLenderRuleSchema = new Schema<IDealDeskLenderRule>(
@@ -273,7 +278,7 @@ const DealDeskLenderRuleSchema = new Schema<IDealDeskLenderRule>(
             at: { type: Date, required: true },
             actorId: Schema.Types.ObjectId,
             actorName: String,
-            action: { type: String, enum: ['seeded', 'proposed', 'approved', 'rejected', 'expired', 'verified'], required: true },
+            action: { type: String, enum: ['seeded', 'proposed', 'approved', 'rejected', 'expired', 'verified', 'needs_review', 'review_cleared'], required: true },
             reason: { type: String, required: true },
             before: Schema.Types.Mixed,
             after: Schema.Types.Mixed,
@@ -302,9 +307,13 @@ const DealDeskLenderRuleSchema = new Schema<IDealDeskLenderRule>(
     minScore: Number,
     maxTerm: Number,
     maxLtv: Number,
+    maxDti: Number,
     maxMileage: Number,
     minModelYear: Number,
     updatedBy: Schema.Types.ObjectId,
+    needsReview: { type: Boolean, default: false },
+    reviewReason: { type: String, default: null },
+    reviewDealId: { type: Schema.Types.ObjectId, default: null },
   },
   { timestamps: true, collection: 'dealdesk_lender_rules' },
 );

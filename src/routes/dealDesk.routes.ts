@@ -10,9 +10,13 @@ import { ApiError } from '../utils/ApiError';
 import * as c from '../controllers/dealDesk.controller';
 import * as lenderRules from '../controllers/dealDeskLenderRules.controller';
 import * as lenderNotes from '../controllers/dealDeskLenderNotes.controller';
+import * as dc from '../controllers/dealDeskDcHandoff.controller';
+import * as customerStatus from '../controllers/dealDeskCustomerStatus.controller';
 import dealMeetings from '../controllers/suprahMeetDealLink.controller';
 import * as vt from '../controllers/vehicleTransfer.controller';
 import { bootDealDesk } from '../services/dealDesk/boot';
+import approvalAccuracy from './dealDeskApprovalAccuracy.routes';
+import * as turnCars from '../controllers/dealDeskTurnCars.controller';
 
 bootDealDesk();
 
@@ -28,6 +32,7 @@ const upload = multer({
 
 const router = express.Router();
 router.use(crmAuth());
+router.use(approvalAccuracy);
 
 router.get('/me', c.getBootstrap);
 router.post('/quote', c.quoteHandler);
@@ -36,7 +41,29 @@ router.get('/metrics', c.getMetrics);
 
 router.get('/deals', c.listDeals);
 router.post('/deals', c.createDeal);
+// Before /deals/:id so "from-lead", "stock-check", and "by-number" are never treated as a deal id.
+router.post('/deals/from-lead/:leadId', c.startDealFromLead);
+router.get('/deals/stock-check', c.stockCheck);
+router.get('/deals/by-number/:dealNumber', dc.getDealByNumber);
+router.get('/dc-handoffs', dc.listDcHandoffs);
+router.post('/deals/:id/dc-handoff', dc.requestDcHandoff);
+router.patch('/deals/:id/dc-handoff', dc.updateDcHandoff);
+router.post('/deals/:id/customer-status-link', customerStatus.createCustomerStatusLink);
+router.delete('/deals/:id/customer-status-link', customerStatus.revokeCustomerStatusLinkHandler);
+router.post('/deals/:id/customer-status-text', customerStatus.textCustomerStatus);
+router.get('/deals/:id/reassign-options', turnCars.getReassignOptions);
+router.post('/deals/:id/reassign-vehicle', turnCars.postReassignVehicle);
+router.get('/deals/:id/turn-cars', turnCars.getTurnCarsHandler);
+router.post('/deals/:id/turn-cars/select', turnCars.postTurnCarSelect);
+router.post('/deals/:id/turn-cars/recalculate', turnCars.postTurnCarsRecalculate);
+router.post('/deals/:id/turn-cars-link', turnCars.postTurnCarsLink);
+router.delete('/deals/:id/turn-cars-link', turnCars.deleteTurnCarsLink);
+router.post('/deals/:id/turn-cars-link/shared', turnCars.postTurnCarsLinkShared);
+router.post('/deals/:id/turn-cars-text', turnCars.postTurnCarsText);
 router.get('/deals/:id', c.getDeal);
+router.get('/deals/:id/auto-advance', c.getAutoAdvance);
+router.post('/deals/:id/auto-advance/pause', c.pauseAutoAdvance);
+router.post('/deals/:id/auto-advance/resume', c.resumeAutoAdvance);
 router.post('/deals/:id/meetings', dealMeetings.create);
 router.get('/deals/:id/meetings', dealMeetings.list);
 router.post('/deals/:id/meetings/:code/revoke', dealMeetings.revoke);
@@ -52,6 +79,7 @@ router.post('/deals/:id/offer/accept', c.acceptOfferHandler);
 router.post('/deals/:id/offer/decline', c.declineOfferHandler);
 router.post('/deals/:id/release', c.releaseHandler);
 router.post('/deals/:id/stage', c.changeStage);
+router.post('/deals/:id/stage/back', c.moveStageBack);
 router.post('/deals/:id/undo-funded', c.undoFunded);
 router.post('/deals/:id/start-fi', c.startFi);
 router.post('/deals/:id/dead', c.markDead);
