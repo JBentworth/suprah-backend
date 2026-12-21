@@ -17,6 +17,7 @@ import * as vt from '../controllers/vehicleTransfer.controller';
 import { bootDealDesk } from '../services/dealDesk/boot';
 import approvalAccuracy from './dealDeskApprovalAccuracy.routes';
 import * as turnCars from '../controllers/dealDeskTurnCars.controller';
+import * as testDrive from '../controllers/testDriveAgreement.controller';
 
 bootDealDesk();
 
@@ -60,6 +61,9 @@ router.post('/deals/:id/turn-cars-link', turnCars.postTurnCarsLink);
 router.delete('/deals/:id/turn-cars-link', turnCars.deleteTurnCarsLink);
 router.post('/deals/:id/turn-cars-link/shared', turnCars.postTurnCarsLinkShared);
 router.post('/deals/:id/turn-cars-text', turnCars.postTurnCarsText);
+router.get('/deals/:id/test-drive-agreements', testDrive.listForDeal);
+router.post('/deals/:id/test-drive-agreements/pull', testDrive.pullAgreementsOntoDeal);
+router.post('/deals/:id/test-drive-agreements/:agreementId/attach', testDrive.attachToDeal);
 router.get('/deals/:id', c.getDeal);
 router.get('/deals/:id/auto-advance', c.getAutoAdvance);
 router.post('/deals/:id/auto-advance/pause', c.pauseAutoAdvance);
