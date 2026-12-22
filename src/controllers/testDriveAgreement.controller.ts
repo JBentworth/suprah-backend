@@ -8,8 +8,9 @@ import { attachAgreementToDeal, linkSignedAgreementsToDeal } from '../services/t
 import { contextFromRequest, canOpenOnDealDesk } from '../services/dealDesk/access';
 import DealDeskDeal from '../models/DealDeskDeal.model';
 import TestDriveAgreement from '../models/TestDriveAgreement.model';
-import { staffAgreementDto } from '../services/testDriveAgreement/serialize';
 import mongoose from 'mongoose';
+import { toDealDetail } from '../services/dealDesk/serialize';
+import { signatureImageBuffer } from '../services/testDriveAgreement/signature';
 
 const ok = (res: Response, data: unknown, message = 'OK', status = 200) => res.status(status).json(new ApiResponse(status, data, message));
 
@@ -58,7 +59,13 @@ export const cancelAgreement = asyncHandler(async (req: Request, res: Response) 
 });
 
 export const textLink = asyncHandler(async (req: Request, res: Response) => {
-  ok(res, await service.textLink(actorFrom(req), String(req.params.id || '')), 'Test drive link sent');
+  const result = await service.textLink(actorFrom(req), String(req.params.id || ''));
+  ok(res, { sent: true, url: result.url }, 'Test drive link sent');
+});
+
+export const listForLead = asyncHandler(async (req: Request, res: Response) => {
+  const agreements = await service.listAgreements(actorFrom(req), { leadId: req.params.leadId });
+  ok(res, { agreements });
 });
 
 async function pipeFile(res: Response, key: string, mime: string, name: string, download: boolean) {
@@ -77,6 +84,16 @@ export const getLicense = asyncHandler(async (req: Request, res: Response) => {
   await pipeFile(res, String(agreement.license?.key), agreement.license?.mime || 'image/jpeg', agreement.license?.name || 'drivers-license.jpg', !!req.query.download);
 });
 
+export const getSignature = asyncHandler(async (req: Request, res: Response) => {
+  const agreement = await service.streamSignature(actorFrom(req), String(req.params.id || ''));
+  const image = signatureImageBuffer(String(agreement.signatureDataUrl || ''));
+  if (!image) throw new ApiError(404, 'No signature is on this agreement.');
+  res.setHeader('Content-Type', image.mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.send(image.buffer);
+});
+
 export const getPdf = asyncHandler(async (req: Request, res: Response) => {
   const agreement = await service.streamPdf(actorFrom(req), String(req.params.id || ''));
   await pipeFile(res, String(agreement.pdfKey), 'application/pdf', 'test-drive-agreement.pdf', !!req.query.download);
@@ -93,16 +110,20 @@ export const attachToDeal = asyncHandler(async (req: Request, res: Response) => 
   const { actor, roles } = await contextFromRequest(req);
   const deal = await DealDeskDeal.findOne({ _id: req.params.id, organizationId: actor.orgId });
   if (!deal || !canOpenOnDealDesk(actor, roles, deal)) throw new ApiError(404, 'Deal not found');
-  if (!mongoose.isValidObjectId(String(req.params.agreementId || ''))) throw new ApiError(404, 'Test drive agreement not found');
-  const agreement = await TestDriveAgreement.findOne({ _id: req.params.agreementId, organizationId: actor.orgId }).select('+license.key +pdfKey');
+  const agreementId = String(req.params.agreementId || req.body?.agreementId || '');
+  if (!mongoose.isValidObjectId(agreementId)) throw new ApiError(404, 'Test drive agreement not found');
+  const agreement = await TestDriveAgreement.findOne({ _id: agreementId, organizationId: actor.orgId }).select('+license.key +pdfKey');
   if (!agreement) throw new ApiError(404, 'Test drive agreement not found');
+  if (agreement.status !== 'signed') throw new ApiError(400, 'Wait until the customer signs before attaching this agreement to the deal.');
   if (agreement.leadId && deal.customer?.leadId && String(agreement.leadId) !== String(deal.customer.leadId) && String(agreement.dealId || '') !== String(deal._id)) {
     throw new ApiError(409, 'This agreement belongs to a different customer.');
   }
-  if (agreement.status !== 'signed') throw new ApiError(409, 'Wait until the customer signs before attaching this agreement to the deal.');
   const updated = await attachAgreementToDeal(agreement, deal, actor);
-  ok(res, { agreement: staffAgreementDto(updated) }, 'Test drive agreement attached to the deal');
+  const freshDeal = await DealDeskDeal.findById(deal._id);
+  ok(res, { deal: toDealDetail(freshDeal || deal), agreement: await service.getAgreement(actorFrom(req), String(updated._id)) }, 'Test drive agreement attached to the deal');
 });
+
+export const attachToDealFromBody = attachToDeal;
 
 export const pullAgreementsOntoDeal = asyncHandler(async (req: Request, res: Response) => {
   const { actor, roles } = await contextFromRequest(req);

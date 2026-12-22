@@ -1,9 +1,9 @@
 import mongoose, { Document, Schema, Types } from 'mongoose';
 
-export const TEST_DRIVE_AGREEMENT_STATUSES = ['awaiting_customer', 'signed', 'cancelled'] as const;
+export const TEST_DRIVE_AGREEMENT_STATUSES = ['awaiting_signature', 'signed', 'cancelled'] as const;
 export type TestDriveAgreementStatus = (typeof TEST_DRIVE_AGREEMENT_STATUSES)[number];
 
-export const TEST_DRIVE_VEHICLE_SOURCES = ['lead', 'deal', 'added'] as const;
+export const TEST_DRIVE_VEHICLE_SOURCES = ['lead', 'deal', 'staff', 'added'] as const;
 export type TestDriveVehicleSource = (typeof TEST_DRIVE_VEHICLE_SOURCES)[number];
 
 export interface ITestDrivePersonRef {
@@ -22,6 +22,7 @@ export interface ITestDriveVehicle {
   stockNumber?: string;
   color?: string;
   mileage?: number;
+  photoUrl?: string;
   source: TestDriveVehicleSource;
   addedAt: Date;
   addedBy?: ITestDrivePersonRef;
@@ -37,6 +38,7 @@ export interface ITestDriveLicense {
 
 export interface ITestDriveLink {
   tokenHash?: string;
+  tokenEncrypted?: string;
   expiresAt?: Date;
   revokedAt?: Date | null;
   createdAt?: Date;
@@ -90,6 +92,7 @@ const VehicleSchema = new Schema<ITestDriveVehicle>(
     stockNumber: { type: String, trim: true },
     color: { type: String, trim: true },
     mileage: Number,
+    photoUrl: { type: String, trim: true },
     source: { type: String, enum: TEST_DRIVE_VEHICLE_SOURCES, required: true },
     addedAt: { type: Date, default: Date.now },
     addedBy: PersonRef,
@@ -102,7 +105,7 @@ const TestDriveAgreementSchema = new Schema<ITestDriveAgreement>(
     organizationId: { type: Schema.Types.ObjectId, required: true, index: true },
     leadId: { type: Schema.Types.ObjectId, index: true },
     dealId: { type: Schema.Types.ObjectId, index: true },
-    status: { type: String, enum: TEST_DRIVE_AGREEMENT_STATUSES, default: 'awaiting_customer', index: true },
+    status: { type: String, enum: TEST_DRIVE_AGREEMENT_STATUSES, default: 'awaiting_signature', index: true },
     customer: {
       firstName: { type: String, trim: true },
       lastName: { type: String, trim: true },
@@ -123,6 +126,7 @@ const TestDriveAgreementSchema = new Schema<ITestDriveAgreement>(
     pdfKey: { type: String, select: false },
     link: {
       tokenHash: { type: String, select: false },
+      tokenEncrypted: { type: String, select: false },
       expiresAt: Date,
       revokedAt: Date,
       createdAt: Date,

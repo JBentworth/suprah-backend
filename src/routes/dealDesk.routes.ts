@@ -64,6 +64,7 @@ router.post('/deals/:id/turn-cars-text', turnCars.postTurnCarsText);
 router.get('/deals/:id/test-drive-agreements', testDrive.listForDeal);
 router.post('/deals/:id/test-drive-agreements/pull', testDrive.pullAgreementsOntoDeal);
 router.post('/deals/:id/test-drive-agreements/:agreementId/attach', testDrive.attachToDeal);
+router.post('/deals/:id/test-drive-agreement/attach', testDrive.attachToDealFromBody);
 router.get('/deals/:id', c.getDeal);
 router.get('/deals/:id/auto-advance', c.getAutoAdvance);
 router.post('/deals/:id/auto-advance/pause', c.pauseAutoAdvance);

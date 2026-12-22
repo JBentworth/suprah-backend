@@ -14,10 +14,16 @@ function loadPdfKit(): PdfKitCtor {
 }
 
 export const TEST_DRIVE_AGREEMENT_TEXT = [
-  'I confirm that I hold a valid driver\'s license and that the photo I attached is my license.',
-  'I will operate the vehicle(s) listed on this agreement carefully, obey traffic laws, and return the vehicle(s) to the dealership.',
-  'I understand the dealership may add another vehicle to this same signed agreement without asking me to sign again.',
-].join(' ');
+  'Action Auto Utah Test Drive Agreement',
+  '',
+  'I confirm that I hold a valid driver\'s license and that I will drive the vehicle(s) listed on this agreement carefully, obey traffic laws, and return the vehicle(s) to the dealership.',
+  '',
+  'I understand that I am responsible for the vehicle(s) while they are in my care, including tickets, damage, and loss, except as covered by the dealership\'s insurance and applicable law.',
+  '',
+  'Additional vehicles may be added to this same agreement later. I do not need to sign again for those cars.',
+  '',
+  'By signing, I agree to these terms and I confirm that the license photo I attached is mine.',
+].join('\n');
 
 export interface AgreementPdfInput {
   dealerName: string;

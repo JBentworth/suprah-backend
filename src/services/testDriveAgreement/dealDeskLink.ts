@@ -42,14 +42,15 @@ export async function attachAgreementToDeal(agreement: any, deal: any, actor?: {
   const withFiles: any = await TestDriveAgreement.findById(agreement._id).select('+license.key +pdfKey');
   if (!withFiles) return agreement;
 
-  const already = withFiles.dealAttachments?.licenseDocId && withFiles.dealAttachments?.agreementDocId && String(withFiles.dealId) === String(deal._id);
+  const already = withFiles.dealAttachments?.agreementDocId && String(withFiles.dealId) === String(deal._id);
   if (already) return withFiles;
 
   const uploadedBy = actor?.id && Types.ObjectId.isValid(actor.id)
     ? { id: new Types.ObjectId(actor.id), name: actor.name || 'Deal Desk' }
     : { name: actor?.name || 'Test drive agreement' };
 
-  if (withFiles.license?.key && !withFiles.dealAttachments?.licenseDocId) {
+  const dealHasLicense = (deal.documents || []).some((doc: any) => doc.kind === 'drivers_license');
+  if (withFiles.license?.key && !dealHasLicense && !withFiles.dealAttachments?.licenseDocId) {
     const buffer = await getAgreementFileBuffer(withFiles.license.key);
     const key = await putDealFile(String(deal.organizationId), String(deal._id), {
       buffer,
@@ -84,7 +85,7 @@ export async function attachAgreementToDeal(agreement: any, deal: any, actor?: {
       mimetype: 'application/pdf',
     });
     deal.documents.push({
-      kind: 'other',
+      kind: 'test_drive_agreement',
       name: `Test Drive Agreement — ${customerNameOf(withFiles.customer)}.pdf`,
       key,
       mime: 'application/pdf',
@@ -98,10 +99,10 @@ export async function attachAgreementToDeal(agreement: any, deal: any, actor?: {
   await deal.save();
 
   const licenseDoc = [...(deal.documents || [])].reverse().find((doc: any) => doc.kind === 'drivers_license');
-  const agreementDoc = [...(deal.documents || [])].reverse().find((doc: any) => doc.kind === 'other' && /Test Drive Agreement/i.test(doc.name || ''));
+  const agreementDoc = [...(deal.documents || [])].reverse().find((doc: any) => doc.kind === 'test_drive_agreement');
   withFiles.dealId = deal._id;
   withFiles.dealAttachments = {
-    licenseDocId: licenseDoc?._id,
+    licenseDocId: withFiles.dealAttachments?.licenseDocId || licenseDoc?._id,
     agreementDocId: agreementDoc?._id,
     attachedAt: new Date(),
   };

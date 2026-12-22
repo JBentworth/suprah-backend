@@ -24,6 +24,7 @@ export interface AgreementVehicleSnapshot {
   stockNumber?: string;
   color?: string;
   mileage?: number;
+  photoUrl?: string;
 }
 
 const text = (value: unknown, max: number): string | undefined => {
@@ -67,6 +68,7 @@ export function snapshotFromInventory(vehicle: any): AgreementVehicleSnapshot {
     stockNumber: text(vehicle?.stockNumber, 40),
     color: text(vehicle?.exteriorColor || vehicle?.color, 40),
     mileage: mileageOf(vehicle?.mileage),
+    photoUrl: text(Array.isArray(vehicle?.images) ? vehicle.images[0] : vehicle?.photoUrl, 500),
   });
 }
 
@@ -123,7 +125,7 @@ function compact(obj: AgreementVehicleSnapshot): AgreementVehicleSnapshot {
   return out;
 }
 
-const INVENTORY_FIELDS = 'vin year make modelName trim exteriorColor stockNumber mileage';
+const INVENTORY_FIELDS = 'vin year make modelName trim exteriorColor stockNumber mileage images';
 
 export async function findInventoryVehicle(
   organizationId: string,

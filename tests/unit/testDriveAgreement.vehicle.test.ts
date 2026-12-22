@@ -83,18 +83,29 @@ describe('test drive signature and payloads', () => {
     expect(JSON.stringify(dto)).not.toContain('secret-key');
     expect(JSON.stringify(dto)).not.toContain('pdf-key');
     expect(JSON.stringify(dto)).not.toContain(png);
-    expect(dto.license?.name).toBe('id.jpg');
+    expect(dto.license?.attached).toBe(true);
+    expect(dto.license?.url).toContain('/license');
+    expect(dto.signature?.url).toContain('/signature');
+    expect(dto.status).toBe('signed');
   });
 
-  test('public payload only asks for a license and a signature', () => {
+  test('unsigned agreements report awaiting_signature, and an expired link reports expired', () => {
+    expect(staffAgreementDto({ _id: 'a2', status: 'awaiting_signature', customer: {}, vehicles: [], link: { expiresAt: new Date(Date.now() + 60_000) } }).status).toBe('awaiting_signature');
+    expect(staffAgreementDto({ _id: 'a3', status: 'awaiting_signature', customer: {}, vehicles: [], link: { expiresAt: new Date(Date.now() - 1000) } }).status).toBe('expired');
+  });
+
+  test('public payload uses dealershipName and licenseAttached', () => {
     const dto = publicAgreementDto({
-      status: 'awaiting_customer',
+      status: 'awaiting_signature',
       customer: { firstName: 'Dana', lastName: 'Cole', phone: '8015550142' },
-      vehicles: [{ year: '2021', make: 'Toyota', model: 'Camry', stockNumber: 'A100' }],
+      vehicles: [{ _id: 'v1', year: '2021', make: 'Toyota', model: 'Camry', stockNumber: 'A100', addedAt: new Date() }],
+      license: { uploadedAt: new Date() },
     }, 'Action Auto');
-    expect(dto.needsLicense).toBe(true);
-    expect(dto.needsSignature).toBe(true);
+    expect(dto.dealershipName).toBe('Action Auto');
+    expect(dto.licenseAttached).toBe(true);
+    expect(dto.status).toBe('awaiting_signature');
     expect(dto).not.toHaveProperty('customerPhone');
     expect(JSON.stringify(dto)).not.toContain('8015550142');
+    expect(JSON.stringify(dto)).not.toContain('signingToken');
   });
 });

@@ -29,6 +29,14 @@ export const postPublicLicense = asyncHandler(async (req: Request, res: Response
 
 export const postPublicSign = asyncHandler(async (req: Request, res: Response) => {
   const token = redactToken(req);
-  const data = await service.publicSign(token, req.body?.signatureDataUrl);
-  res.status(200).json(new ApiResponse(200, data, 'Signed'));
+  try {
+    const data = await service.publicSign(token, req.body?.signatureDataUrl);
+    res.status(200).json(new ApiResponse(200, data, 'Signed'));
+  } catch (error: any) {
+    if (error?.statusCode === 409 && error.publicView) {
+      res.status(409).json(new ApiResponse(409, error.publicView, error.message));
+      return;
+    }
+    throw error;
+  }
 });

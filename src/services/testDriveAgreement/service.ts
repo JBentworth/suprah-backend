@@ -7,6 +7,7 @@ import { ApiError } from '../../utils/ApiError';
 import { orgIdVariants } from '../../utils/crmStaff';
 import { touchLeadActivity } from '../../utils/leadActivity';
 import { dealershipPublicContact } from '../dealDesk/customerStatus';
+import { decryptPii, encryptPii, ensurePiiKeysReady } from '../dealDesk/pii';
 import {
   resolveDealVehicle,
   resolveLeadCameInVehicle,
@@ -55,7 +56,7 @@ function customerFromDeal(deal: any) {
   };
 }
 
-function vehicleDoc(snapshot: AgreementVehicleSnapshot, source: 'lead' | 'deal' | 'added', actor?: StaffActor) {
+function vehicleDoc(snapshot: AgreementVehicleSnapshot, source: 'lead' | 'deal' | 'staff', actor?: StaffActor) {
   return {
     vehicleId: snapshot.vehicleId && mongoose.isValidObjectId(snapshot.vehicleId) ? new Types.ObjectId(snapshot.vehicleId) : undefined,
     year: snapshot.year,
@@ -66,25 +67,60 @@ function vehicleDoc(snapshot: AgreementVehicleSnapshot, source: 'lead' | 'deal' 
     stockNumber: snapshot.stockNumber,
     color: snapshot.color,
     mileage: snapshot.mileage,
+    photoUrl: snapshot.photoUrl,
     source,
     addedAt: new Date(),
     addedBy: actor ? person(actor) : undefined,
   };
 }
 
+const STAFF_SECRET_SELECT = '+license.key +pdfKey +signatureDataUrl +link.tokenHash +link.tokenEncrypted';
+
 async function loadAgreement(orgId: string, id: string, withSecrets = false) {
   if (!mongoose.isValidObjectId(id)) throw new ApiError(404, 'Test drive agreement not found');
   const query = TestDriveAgreement.findOne({ _id: id, ...orgFilter(orgId) });
-  if (withSecrets) query.select('+license.key +pdfKey +signatureDataUrl +link.tokenHash');
+  query.select(withSecrets ? STAFF_SECRET_SELECT : '+link.tokenEncrypted');
   const agreement = await query;
   if (!agreement) throw new ApiError(404, 'Test drive agreement not found');
   return agreement;
 }
 
+async function dealershipNameOf(orgId: unknown) {
+  const contact = await dealershipPublicContact(orgId);
+  return contact.name;
+}
+
+async function signingLinkOf(agreement: any): Promise<{ token: string | null; url: string }> {
+  try {
+    await ensurePiiKeysReady();
+  } catch {
+    // Staff still get the agreement if the signing token cannot be decrypted.
+  }
+  const token = decryptPii(agreement?.link?.tokenEncrypted);
+  return { token: token || null, url: token ? testDrivePublicUrl(token) : '' };
+}
+
+async function presentStaff(agreement: any) {
+  const fresh = agreement?.link?.tokenEncrypted
+    ? agreement
+    : await TestDriveAgreement.findById(agreement._id).select('+link.tokenEncrypted');
+  const row = fresh || agreement;
+  const link = await signingLinkOf(row);
+  return staffAgreementDto(row, {
+    signingUrl: link.url,
+    signingToken: link.token,
+    dealershipName: await dealershipNameOf(row.organizationId),
+  });
+}
+
 async function issueLink(agreement: ITestDriveAgreement) {
+  await ensurePiiKeysReady();
   const issued = mintTestDriveToken();
+  const tokenEncrypted = encryptPii(issued.token);
+  if (!tokenEncrypted) throw new ApiError(503, 'Couldn’t save the signing link. Please try again in a moment.');
   agreement.link = {
     tokenHash: issued.tokenHash,
+    tokenEncrypted,
     expiresAt: new Date(Date.now() + TEST_DRIVE_LINK_TTL_MS),
     revokedAt: null,
     createdAt: agreement.link?.createdAt || new Date(),
@@ -98,8 +134,16 @@ async function existingOpenAgreement(orgId: string, filter: Record<string, unkno
   return TestDriveAgreement.findOne({
     ...orgFilter(orgId),
     ...filter,
-    status: { $in: ['awaiting_customer', 'signed'] },
-  }).sort({ createdAt: -1 });
+    status: { $in: ['awaiting_signature', 'signed'] },
+  })
+    .select('+link.tokenEncrypted')
+    .sort({ createdAt: -1 });
+}
+
+function requireCustomerName(customer: { firstName?: string; lastName?: string }) {
+  if (!String(customer.firstName || '').trim() && !String(customer.lastName || '').trim()) {
+    throw new ApiError(400, 'Add the customer’s name before starting a test drive.');
+  }
 }
 
 export async function startFromLead(actor: StaffActor, leadId: string, body: { vehicleId?: unknown } = {}) {
@@ -108,35 +152,40 @@ export async function startFromLead(actor: StaffActor, leadId: string, body: { v
     .select('firstName lastName email identityEmailExcluded phone vehicle vehicleId')
     .lean();
   if (!lead) throw new ApiError(404, 'Lead not found');
+  const customer = customerFromLead(lead);
+  requireCustomerName(customer);
 
   const existing = await existingOpenAgreement(actor.orgId, { leadId: lead._id });
   if (existing) {
     const linked = await linkAgreementIfDealExists(existing, actor);
-    return { agreement: staffAgreementDto(linked), reused: true, url: null as string | null };
+    const agreement = await presentStaff(linked);
+    return { agreement, reused: true, url: agreement.signingUrl };
   }
 
   let vehicle = await resolveLeadCameInVehicle(actor.orgId, lead);
   if (!vehicle && body.vehicleId) vehicle = await resolveStaffVehicle(actor.orgId, { vehicleId: body.vehicleId });
-  if (!vehicle) throw new ApiError(409, 'This lead has no vehicle. Add the car on the lead, then start the test drive.');
+  if (!vehicle) throw new ApiError(400, 'This lead has no vehicle. Add the car on the lead, then start the test drive.');
 
   const agreement = await TestDriveAgreement.create({
     organizationId: new Types.ObjectId(actor.orgId),
     leadId: lead._id,
-    status: 'awaiting_customer',
-    customer: customerFromLead(lead),
+    status: 'awaiting_signature',
+    customer,
     vehicles: [vehicleDoc(vehicle, 'lead', actor)],
     createdBy: person(actor),
   });
   const link = await issueLink(agreement);
   const linked = await linkAgreementIfDealExists(agreement, actor);
   await touchLeadActivity(lead._id, actor.orgId);
-  return { agreement: staffAgreementDto(linked, { url: link.url }), reused: false, url: link.url, token: link.token };
+  const presented = await presentStaff(linked);
+  return { agreement: presented, reused: false, url: presented.signingUrl || link.url, token: link.token };
 }
 
 export async function startFromDeal(actor: StaffActor, dealId: string, body: { vehicleId?: unknown } = {}) {
   if (!mongoose.isValidObjectId(dealId)) throw new ApiError(404, 'Deal not found');
   const deal: any = await DealDeskDeal.findOne({ _id: dealId, organizationId: new Types.ObjectId(actor.orgId) });
   if (!deal) throw new ApiError(404, 'Deal not found');
+  requireCustomerName(customerFromDeal(deal));
 
   const existing = await existingOpenAgreement(actor.orgId, {
     $or: [{ dealId: deal._id }, ...(deal.customer?.leadId ? [{ leadId: deal.customer.leadId }] : [])],
@@ -144,7 +193,8 @@ export async function startFromDeal(actor: StaffActor, dealId: string, body: { v
   if (existing) {
     existing.dealId = deal._id;
     const linked = await linkAgreementIfDealExists(existing, actor);
-    return { agreement: staffAgreementDto(linked), reused: true, url: null as string | null };
+    const agreement = await presentStaff(linked);
+    return { agreement, reused: true, url: agreement.signingUrl };
   }
 
   let vehicle = await resolveDealVehicle(actor.orgId, deal.vehicle);
@@ -153,20 +203,21 @@ export async function startFromDeal(actor: StaffActor, dealId: string, body: { v
     if (lead) vehicle = await resolveLeadCameInVehicle(actor.orgId, lead);
   }
   if (!vehicle && body.vehicleId) vehicle = await resolveStaffVehicle(actor.orgId, { vehicleId: body.vehicleId });
-  if (!vehicle) throw new ApiError(409, 'This deal has no vehicle. Add the car, then start the test drive.');
+  if (!vehicle) throw new ApiError(400, 'This deal has no vehicle. Add the car, then start the test drive.');
 
   const agreement = await TestDriveAgreement.create({
     organizationId: new Types.ObjectId(actor.orgId),
     leadId: deal.customer?.leadId || undefined,
     dealId: deal._id,
-    status: 'awaiting_customer',
+    status: 'awaiting_signature',
     customer: customerFromDeal(deal),
     vehicles: [vehicleDoc(vehicle, deal.customer?.leadId ? 'lead' : 'deal', actor)],
     createdBy: person(actor),
   });
-  const link = await issueLink(agreement);
+  await issueLink(agreement);
   if (agreement.leadId) await touchLeadActivity(agreement.leadId, actor.orgId);
-  return { agreement: staffAgreementDto(agreement, { url: link.url }), reused: false, url: link.url, token: link.token };
+  const presented = await presentStaff(agreement);
+  return { agreement: presented, reused: false, url: presented.signingUrl, token: presented.signingToken };
 }
 
 export async function listAgreements(actor: StaffActor, query: { leadId?: unknown; dealId?: unknown }) {
@@ -179,13 +230,13 @@ export async function listAgreements(actor: StaffActor, query: { leadId?: unknow
     if (!mongoose.isValidObjectId(String(query.dealId))) throw new ApiError(400, 'Deal not found');
     filter.dealId = query.dealId;
   }
-  const rows = await TestDriveAgreement.find(filter).sort({ createdAt: -1 }).limit(50);
-  return rows.map((row) => staffAgreementDto(row));
+  const rows = await TestDriveAgreement.find(filter).select('+link.tokenEncrypted').sort({ createdAt: -1 }).limit(50);
+  return Promise.all(rows.map((row) => presentStaff(row)));
 }
 
 export async function getAgreement(actor: StaffActor, id: string) {
   const agreement = await loadAgreement(actor.orgId, id);
-  return staffAgreementDto(agreement);
+  return presentStaff(agreement);
 }
 
 export async function refreshLink(actor: StaffActor, id: string) {
@@ -193,14 +244,15 @@ export async function refreshLink(actor: StaffActor, id: string) {
   if (agreement.status === 'cancelled') throw new ApiError(409, 'This test drive agreement was cancelled.');
   if (agreement.status === 'signed') throw new ApiError(409, 'This agreement is already signed.');
   const link = await issueLink(agreement);
-  return { agreement: staffAgreementDto(agreement, { url: link.url }), url: link.url, token: link.token };
+  const presented = await presentStaff(agreement);
+  return { agreement: presented, url: presented.signingUrl || link.url, token: link.token };
 }
 
 export async function addVehicle(actor: StaffActor, id: string, body: { vehicleId?: unknown; vin?: unknown; stockNumber?: unknown; confirmLicenseOnFile?: unknown }) {
   const agreement = await loadAgreement(actor.orgId, id);
   if (agreement.status === 'cancelled') throw new ApiError(409, 'This test drive agreement was cancelled.');
   const snapshot = await resolveStaffVehicle(actor.orgId, body);
-  if (!snapshot) throw new ApiError(404, 'Vehicle not found in inventory.');
+  if (!snapshot) throw new ApiError(400, 'Vehicle not found in inventory.');
   const already = (agreement.vehicles || []).some((vehicle: any) =>
     sameAgreementVehicle(
       { vehicleId: vehicle.vehicleId ? String(vehicle.vehicleId) : undefined, vin: vehicle.vin, stockNumber: vehicle.stockNumber },
@@ -208,11 +260,12 @@ export async function addVehicle(actor: StaffActor, id: string, body: { vehicleI
     ),
   );
   if (already) throw new ApiError(409, 'That car is already on this agreement.');
-  agreement.vehicles.push(vehicleDoc(snapshot, 'added', actor) as any);
+  agreement.vehicles.push(vehicleDoc(snapshot, 'staff', actor) as any);
   await agreement.save();
   if (agreement.leadId) await touchLeadActivity(agreement.leadId, actor.orgId);
+  const presented = await presentStaff(await loadAgreement(actor.orgId, id));
   return {
-    agreement: staffAgreementDto(agreement),
+    agreement: presented,
     licenseCheck: {
       required: false,
       confirmed: body.confirmLicenseOnFile === true || body.confirmLicenseOnFile === 'true',
@@ -228,7 +281,7 @@ export async function cancelAgreement(actor: StaffActor, id: string) {
   agreement.cancelledAt = new Date();
   if (agreement.link) agreement.link.revokedAt = new Date();
   await agreement.save();
-  return staffAgreementDto(agreement);
+  return presentStaff(agreement);
 }
 
 export async function streamLicense(actor: StaffActor, id: string) {
@@ -248,15 +301,22 @@ export async function streamPdf(actor: StaffActor, id: string) {
   return agreement;
 }
 
+export async function streamSignature(actor: StaffActor, id: string) {
+  const agreement = await loadAgreement(actor.orgId, id, true);
+  if (agreement.status !== 'signed' || !agreement.signatureDataUrl) throw new ApiError(404, 'No signature is on this agreement.');
+  return agreement;
+}
+
 export async function textLink(actor: StaffActor, id: string) {
   const agreement = await loadAgreement(actor.orgId, id, true);
-  if (agreement.status !== 'awaiting_customer') throw new ApiError(409, 'Only an unsigned agreement can be texted.');
+  if (agreement.status !== 'awaiting_signature') throw new ApiError(400, 'Only an unsigned agreement can be texted.');
   const phone = String(agreement.customer?.phone || '').trim();
-  if (!phone) throw new ApiError(409, 'Add a customer phone number before texting the test drive link.');
-  const link = await issueLink(agreement);
+  if (!phone) throw new ApiError(400, 'Add a customer phone number before texting the test drive link.');
+  const link = await signingLinkOf(agreement);
+  if (!link.url) throw new ApiError(400, 'This signing link is no longer available.');
   const comm = await import('../communication.service');
   if (await comm.isSmsOptedOut(actor.orgId, phone)) {
-    throw new ApiError(409, 'This customer opted out of texts (replied STOP), so the test drive link was not sent.');
+    throw new ApiError(400, 'This customer opted out of texts (replied STOP), so the test drive link was not sent.');
   }
   const first = String(agreement.customer?.firstName || '').trim() || 'there';
   const org: any = await Organization.findById(actor.orgId).select('name').lean();
@@ -270,10 +330,10 @@ export async function textLink(actor: StaffActor, id: string) {
     leadId: agreement.leadId,
     actor: { userId: actor.id, name: actor.name },
   });
-  if (sent === false) throw new ApiError(409, 'The test drive link was not sent.');
+  if (sent === false) throw new ApiError(400, 'The test drive link was not sent.');
   agreement.link = { ...(agreement.link || {}), lastTextedAt: new Date() };
   await agreement.save();
-  return { agreement: staffAgreementDto(agreement, { url: link.url }), url: link.url };
+  return { sent: true as const, url: link.url, agreement: await presentStaff(agreement) };
 }
 
 export async function findByPublicToken(token: string) {
@@ -322,8 +382,13 @@ export async function publicUploadLicense(token: string, file: { buffer: Buffer;
 export async function publicSign(token: string, signatureDataUrl: unknown) {
   const agreement = await findByPublicToken(token);
   if (!agreement) throw new ApiError(404, 'Not found');
-  if (agreement.status === 'signed') throw new ApiError(409, 'This agreement is already signed.');
-  if (!agreement.license?.uploadedAt) throw new ApiError(409, 'Attach a photo of your driver\'s license, then sign.');
+  if (agreement.status === 'signed') {
+    const contact = await dealershipPublicContact(agreement.organizationId);
+    const error: any = new ApiError(409, 'This agreement is already signed.');
+    error.publicView = publicAgreementDto(agreement, contact.name);
+    throw error;
+  }
+  if (!agreement.license?.uploadedAt) throw new ApiError(400, 'Attach a photo of your driver\'s license, then sign.');
   let signature: string;
   try {
     signature = parseSignatureDataUrl(signatureDataUrl);
@@ -361,8 +426,8 @@ export async function listForDeal(actor: StaffActor, dealId: string) {
     $or: [{ dealId: deal._id }],
   };
   if (deal.customer?.leadId) filter.$or.push({ leadId: deal.customer.leadId });
-  const rows = await TestDriveAgreement.find(filter).sort({ createdAt: -1 }).limit(20);
-  return rows.map((row) => staffAgreementDto(row));
+  const rows = await TestDriveAgreement.find(filter).select('+link.tokenEncrypted').sort({ createdAt: -1 }).limit(20);
+  return Promise.all(rows.map((row) => presentStaff(row)));
 }
 
 export { findOpenDealForAgreement };

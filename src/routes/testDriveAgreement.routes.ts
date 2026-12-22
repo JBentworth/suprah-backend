@@ -15,9 +15,11 @@ router.post('/from-deal/:dealId', c.startFromDeal);
 router.get('/:id', c.getAgreement);
 router.post('/:id/link', c.refreshLink);
 router.post('/:id/text', c.textLink);
+router.post('/:id/send', c.textLink);
 router.post('/:id/vehicles', c.addVehicle);
 router.post('/:id/cancel', c.cancelAgreement);
 router.get('/:id/license', c.getLicense);
+router.get('/:id/signature', c.getSignature);
 router.get('/:id/pdf', c.getPdf);
 
 export default router;
