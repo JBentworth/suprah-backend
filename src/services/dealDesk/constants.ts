@@ -126,6 +126,7 @@ export const DOCUMENT_KINDS = [
   'insurance',
   'references',
   'trade_title',
+  'test_drive_agreement',
   'other',
 ] as const;
 export type DealDocumentKind = (typeof DOCUMENT_KINDS)[number];

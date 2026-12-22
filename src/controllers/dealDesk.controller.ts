@@ -87,6 +87,8 @@ import { dealBuilderRankingV2Enabled, multiTradeEnabled, purchaseContractEnabled
 import { applyDealBuilderRanking, structuralDealWarnings } from '../services/dealDesk/rankingV2';
 import { loadDealApprovalView, orderMatchesByTrackRecord, trackDealDead, trackDealRestored } from '../services/dealDesk/approvalAccuracy.service';
 import { applyMultiTradeWrite, MAX_TRADES } from '../services/dealDesk/trades';
+import { linkSignedAgreementsToDeal } from '../services/testDriveAgreement/dealDeskLink';
+import { listForDeal as listTestDriveAgreementsForDeal } from '../services/testDriveAgreement/service';
 
 /* ───────────────────────── validation ───────────────────────── */
 
@@ -600,6 +602,7 @@ export const getDeal = asyncHandler(async (req: Request, res: Response) => {
           messages: messages.reverse().map(toMessageDTO),
           events: (events as any[]).map((e) => ({ id: String(e._id), action: e.action, actorName: e.actorName, from: e.from, to: e.to, meta: e.meta, createdAt: e.createdAt })),
           permissions: permissionsFor(recomputed, actor, roles),
+          testDriveAgreements: await listTestDriveAgreementsForDeal(actor, String(recomputed._id)).catch(() => []),
         });
       }
     } else {
@@ -617,6 +620,7 @@ export const getDeal = asyncHandler(async (req: Request, res: Response) => {
     messages: messages.reverse().map(toMessageDTO),
     events: (events as any[]).map((e) => ({ id: String(e._id), action: e.action, actorName: e.actorName, from: e.from, to: e.to, meta: e.meta, createdAt: e.createdAt })),
     permissions: permissionsFor(deal, actor, roles),
+    testDriveAgreements: await listTestDriveAgreementsForDeal(actor, String(deal._id)).catch(() => []),
   });
 });
 
@@ -753,6 +757,7 @@ export const createDeal = asyncHandler(async (req: Request, res: Response) => {
   await deal.save();
   await logEvent(deal, actor, 'created', { source: deal.source });
   emitDealChanged(deal, 'created');
+  await linkSignedAgreementsToDeal(deal, actor).catch(() => undefined);
   ok(res, { deal: detailOf(deal, await warnDuplicateStock(deal)) }, 'Deal created', 201);
 });
 
@@ -774,6 +779,7 @@ export const startDealFromLead = asyncHandler(async (req: Request, res: Response
     });
     queueAutoAdvance(current?._id);
   }
+  await linkSignedAgreementsToDeal(current, actor).catch(() => undefined);
   ok(
     res,
     { deal: detailOf(current, await warnDuplicateStock(current)), reused, permissions: permissionsFor(current, actor, roles) },

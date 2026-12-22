@@ -122,6 +122,9 @@ import dealDeskRoute from "./dealDesk.routes";
 import dealDeskPublicRoute from "./dealDeskPublic.routes";
 import dealStatusPublicRoute from "./dealStatusPublic.routes";
 import dealDeskTurnCarsPublicRoute from "./dealDeskTurnCarsPublic.routes";
+import testDriveAgreementRoute from "./testDriveAgreement.routes";
+import testDriveAgreementLeadRoute from "./testDriveAgreementLead.routes";
+import testDriveAgreementPublicRoute from "./testDriveAgreementPublic.routes";
 import oneRoomRoute from "./oneRoom.routes";
 import onlineBookingRoute from "./onlineBooking.routes";
 import onlineBookingPublicRoute from "./onlineBookingPublic.routes";
@@ -331,6 +334,15 @@ const defaultRoutes = [
     path: "/crm/deal-desk",
     route: dealDeskRoute,
   },
+  // Test drive agreements — same shadowing rule: must stay ABOVE "/crm".
+  {
+    path: "/crm/test-drive-agreements",
+    route: testDriveAgreementRoute,
+  },
+  {
+    path: "/crm/leads",
+    route: testDriveAgreementLeadRoute,
+  },
   // One Room: same rule, must stay ABOVE "/crm".
   {
     path: "/crm/one-room",
@@ -348,6 +360,10 @@ const defaultRoutes = [
   {
     path: "/public/turn-cars",
     route: dealDeskTurnCarsPublicRoute,
+  },
+  {
+    path: "/public/test-drive",
+    route: testDriveAgreementPublicRoute,
   },
   {
     path: "/public/files",
