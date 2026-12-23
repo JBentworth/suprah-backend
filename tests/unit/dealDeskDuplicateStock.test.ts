@@ -31,6 +31,12 @@ import { toDealDetail, toDealSummary } from '../../src/services/dealDesk/seriali
 import { emitDealChanged, setDealDeskNamespace } from '../../src/services/dealDesk/realtime';
 import dealDeskRouter from '../../src/routes/dealDesk.routes';
 
+async function waitForEmit(emit: jest.Mock) {
+  for (let i = 0; i < 40 && emit.mock.calls.length === 0; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 const FLAG = 'DEAL_DESK_DUPLICATE_STOCK_WARNING';
 const ORG = '507f1f77bcf86cd799439011';
 const OTHER_ORG = '507f1f77bcf86cd799439012';
@@ -267,12 +273,13 @@ describe('lookups', () => {
 });
 
 describe('deal:upsert', () => {
-  test('flag off emits the summary with no extra field and no lookup', () => {
+  test('flag off emits the summary with no extra field and no lookup', async () => {
     process.env[FLAG] = 'off';
     const emit = jest.fn();
     const find = jest.spyOn(DealDeskDeal, 'find');
     setDealDeskNamespace({ to: () => ({ emit }) });
     emitDealChanged(deal(), 'created');
+    await waitForEmit(emit);
     expect(find).not.toHaveBeenCalled();
     expect(emit).toHaveBeenCalledTimes(1);
     expect(emit.mock.calls[0][0]).toBe('deal:upsert');
@@ -280,11 +287,12 @@ describe('deal:upsert', () => {
     expect(emit.mock.calls[0][1].deal).not.toHaveProperty('hasDuplicateStock');
   });
 
-  test('a deal with no stock number emits immediately with the flag cleared', () => {
+  test('a deal with no stock number emits immediately with the flag cleared', async () => {
     const emit = jest.fn();
     const find = jest.spyOn(DealDeskDeal, 'find');
     setDealDeskNamespace({ to: () => ({ emit }) });
     emitDealChanged(deal({ vehicle: {} }), 'edited');
+    await waitForEmit(emit);
     expect(find).not.toHaveBeenCalled();
     expect(emit).toHaveBeenCalledTimes(1);
     expect(emit.mock.calls[0][1].deal.hasDuplicateStock).toBe(false);
@@ -298,7 +306,7 @@ describe('deal:upsert', () => {
       { _id: DEAL_B, dealNumber: 279, stage: 'submitted', customer: { firstName: 'Bo', lastName: 'Ng' }, salesperson: { name: 'Pat Desk' } },
     ]);
     emitDealChanged(deal(), 'edited');
-    await new Promise((resolve) => setImmediate(resolve));
+    await waitForEmit(emit);
     expect(emit).toHaveBeenCalledTimes(1);
     expect(emit.mock.calls[0][0]).toBe('deal:upsert');
     expect(emit.mock.calls[0][1].deal.hasDuplicateStock).toBe(true);

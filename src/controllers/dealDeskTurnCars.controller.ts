@@ -11,6 +11,7 @@ import { ApiError } from '../utils/ApiError';
 import DealDeskDeal from '../models/DealDeskDeal.model';
 import { contextFromRequest, assertCanView } from '../services/dealDesk/access';
 import { toDealDetail } from '../services/dealDesk/serialize';
+import { attachDcContractedAlert } from '../services/dealDesk/dcContractedAlert';
 import { vehicleSoldGuardEnabled, turnCarsEnabled, turnCarsCustomerLinkEnabled } from '../services/dealDesk/flags';
 import { listReassignOptions, reassignDealVehicle } from '../services/dealDesk/vehicleSoldGuard';
 import { getTurnCars, recalculateTurnCars, selectTurnCar } from '../services/dealDesk/turnCars';
@@ -56,6 +57,7 @@ export const postReassignVehicle = asyncHandler(async (req: Request, res: Respon
     .parse(req.body || {});
   if (!body.stockNumber && !body.vehicleId) throw new ApiError(400, 'Send a stockNumber or vehicleId.');
   const updated = await reassignDealVehicle(deal, actor, body);
+  await attachDcContractedAlert(updated);
   ok(res, { deal: toDealDetail(updated) }, 'Vehicle reassigned');
 });
 
@@ -92,6 +94,7 @@ export const postTurnCarSelect = asyncHandler(async (req: Request, res: Response
     .parse(req.body || {});
   const source = body.source === 'customer_pick' || (deal as any).customerPick?.vehicleId === body.vehicleId ? 'customer_pick' : 'staff';
   const updated = await selectTurnCar(deal, actor, body.vehicleId, source);
+  await attachDcContractedAlert(updated);
   ok(res, { deal: toDealDetail(updated) }, 'Turn car selected');
 });
 
