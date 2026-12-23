@@ -411,7 +411,9 @@ async function warnDuplicateStock(deal: { _id?: unknown; organizationId?: unknow
   }
 }
 
-function detailOf(deal: any, duplicateStock?: DuplicateStockHit[], approval?: { currentPrediction?: unknown; outcome?: unknown } | null) {
+async function detailOf(deal: any, duplicateStock?: DuplicateStockHit[], approval?: { currentPrediction?: unknown; outcome?: unknown } | null) {
+  const { attachDcContractedAlert } = await import('../services/dealDesk/dcContractedAlert');
+  await attachDcContractedAlert(deal);
   if (duplicateStock === undefined && approval == null) return toDealDetail(deal);
   return toDealDetail(deal, { ...(duplicateStock === undefined ? {} : { duplicateStock }), ...(approval != null ? { approval } : {}) });
 }
@@ -611,7 +613,7 @@ export const getDeal = asyncHandler(async (req: Request, res: Response) => {
         ]);
         await withLiveSmsConsent(recomputed);
         return ok(res, {
-          deal: detailOf(recomputed, await warnDuplicateStock(recomputed), await loadDealApprovalView(recomputed)),
+          deal: await detailOf(recomputed, await warnDuplicateStock(recomputed), await loadDealApprovalView(recomputed)),
           messages: messages.reverse().map(toMessageDTO),
           events: (events as any[]).map((e) => ({ id: String(e._id), action: e.action, actorName: e.actorName, from: e.from, to: e.to, meta: e.meta, createdAt: e.createdAt })),
           permissions: permissionsFor(recomputed, actor, roles),
@@ -628,7 +630,7 @@ export const getDeal = asyncHandler(async (req: Request, res: Response) => {
   ]);
   await withLiveSmsConsent(deal);
   ok(res, {
-    deal: detailOf(deal, await warnDuplicateStock(deal), await loadDealApprovalView(deal)),
+    deal: await detailOf(deal, await warnDuplicateStock(deal), await loadDealApprovalView(deal)),
     messages: messages.reverse().map(toMessageDTO),
     events: (events as any[]).map((e) => ({ id: String(e._id), action: e.action, actorName: e.actorName, from: e.from, to: e.to, meta: e.meta, createdAt: e.createdAt })),
     permissions: permissionsFor(deal, actor, roles),
@@ -779,7 +781,7 @@ export const createDeal = asyncHandler(async (req: Request, res: Response) => {
   await deal.save();
   await logEvent(deal, actor, 'created', { source: deal.source });
   emitDealChanged(deal, 'created');
-  ok(res, { deal: detailOf(deal, await warnDuplicateStock(deal)) }, 'Deal created', 201);
+  ok(res, { deal: await detailOf(deal, await warnDuplicateStock(deal)) }, 'Deal created', 201);
 });
 
 /**
@@ -804,7 +806,7 @@ export const startDealFromLead = asyncHandler(async (req: Request, res: Response
   }
   ok(
     res,
-    { deal: detailOf(current, await warnDuplicateStock(current)), reused, permissions: permissionsFor(current, actor, roles) },
+    { deal: await detailOf(current, await warnDuplicateStock(current)), reused, permissions: permissionsFor(current, actor, roles) },
     reused ? 'Deal opened' : 'Deal created',
     reused ? 200 : 201,
   );
@@ -844,7 +846,7 @@ export const updateDeal = asyncHandler(async (req: Request, res: Response) => {
   // The FM working the deal can correct anything on it (trade-in, co-signer, vehicle…).
   // This used to keep only Four Square fields, which silently dropped trade-in edits.
   const allowed = Object.keys(set);
-  if (!allowed.length && !unset.length) return ok(res, { deal: toDealDetail(deal) }, 'No changes');
+  if (!allowed.length && !unset.length) return ok(res, { deal: await detailOf(deal) }, 'No changes');
 
   // capture before → after for the deal's change log (everyone can read it)
   const changes = describeChanges(deal, set, unset);
@@ -877,7 +879,7 @@ export const updateDeal = asyncHandler(async (req: Request, res: Response) => {
   emitDealChanged(fresh, 'edited');
   const duplicateStock = stockChanged ? await warnDuplicateStock(fresh) : undefined;
   queueAutoAdvance(fresh?._id);
-  ok(res, { deal: detailOf(fresh, duplicateStock) }, 'Deal updated');
+  ok(res, { deal: await detailOf(fresh, duplicateStock) }, 'Deal updated');
 });
 
 /* ───────────────────────── change log ───────────────────────── */
@@ -957,7 +959,7 @@ export const startFi = asyncHandler(async (req: Request, res: Response) => {
     meta: { depositReceived: !!dep?.receivedAt, depositAmount: dep?.amount },
     systemMessage: `${actor.name} started F&I${dep?.receivedAt ? '' : ' (no deposit recorded as received)'}.`,
   });
-  ok(res, { deal: toDealDetail(updated), permissions: permissionsFor(updated, actor, roles) }, 'In F&I');
+  ok(res, { deal: await detailOf(updated), permissions: permissionsFor(updated, actor, roles) }, 'In F&I');
 });
 
 /* ───────────────────────── Dead deals ───────────────────────── */
@@ -985,7 +987,7 @@ export const markDead = asyncHandler(async (req: Request, res: Response) => {
   await postSystemMessage(updated, `${actor.name} marked the deal Dead. Reason: ${reason}`);
   emitDealChanged(updated, 'dead');
   noteCustomerStatusChange(updated, { stage: deal.stage, dead: null });
-  ok(res, { deal: toDealDetail(updated), permissions: permissionsFor(updated, actor, roles) }, 'Marked Dead');
+  ok(res, { deal: await detailOf(updated), permissions: permissionsFor(updated, actor, roles) }, 'Marked Dead');
 });
 
 export const restoreDead = asyncHandler(async (req: Request, res: Response) => {
@@ -1004,7 +1006,7 @@ export const restoreDead = asyncHandler(async (req: Request, res: Response) => {
   await postSystemMessage(updated, `${actor.name} restored the deal to ${STAGE_LABELS[updated.stage as DealStage]}${note ? `. ${note}` : '.'}`);
   emitDealChanged(updated, 'restored');
   noteCustomerStatusChange(updated, { stage: deal.stage, dead: was });
-  ok(res, { deal: toDealDetail(updated), permissions: permissionsFor(updated, actor, roles) }, 'Restored');
+  ok(res, { deal: await detailOf(updated), permissions: permissionsFor(updated, actor, roles) }, 'Restored');
 });
 
 export const submitDeal = asyncHandler(async (req: Request, res: Response) => {
@@ -1056,7 +1058,7 @@ export const submitDeal = asyncHandler(async (req: Request, res: Response) => {
     );
   }
   queueAutoAdvance(updated?._id);
-  ok(res, { deal: detailOf(updated, duplicateStock) }, 'Deal submitted');
+  ok(res, { deal: await detailOf(updated, duplicateStock) }, 'Deal submitted');
 });
 
 export const pickupDeal = asyncHandler(async (req: Request, res: Response) => {
@@ -1068,7 +1070,7 @@ export const pickupDeal = asyncHandler(async (req: Request, res: Response) => {
     action: 'picked_up',
     systemMessage: `${actor.name} picked up the deal.`,
   });
-  ok(res, { deal: toDealDetail(updated) }, 'Deal picked up');
+  ok(res, { deal: await detailOf(updated) }, 'Deal picked up');
 });
 
 export const returnToQueue = asyncHandler(async (req: Request, res: Response) => {
@@ -1079,7 +1081,7 @@ export const returnToQueue = asyncHandler(async (req: Request, res: Response) =>
     action: 'returned_to_queue',
     systemMessage: `${actor.name} put the deal back in the queue.`,
   });
-  ok(res, { deal: toDealDetail(updated) }, 'Returned to queue');
+  ok(res, { deal: await detailOf(updated) }, 'Returned to queue');
 });
 
 export const analyzeDealHandler = asyncHandler(async (req: Request, res: Response) => {
@@ -1088,7 +1090,7 @@ export const analyzeDealHandler = asyncHandler(async (req: Request, res: Respons
   try {
     const preview = previewBuilderRun(deal);
     const updated = await startAnalysis(String(deal._id), actor);
-    ok(res, { deal: toDealDetail(updated), missing: preview.missing, assumptions: preview.assumptions }, 'Deal Builder started', 202);
+    ok(res, { deal: await detailOf(updated), missing: preview.missing, assumptions: preview.assumptions }, 'Deal Builder started', 202);
   } catch (err) {
     if (err instanceof ApiError) throw err;
     const { builderFatalMessage } = await import('../services/dealDesk/builderRun');
@@ -1107,7 +1109,7 @@ export const requestInfo = asyncHandler(async (req: Request, res: Response) => {
     systemMessage: `${actor.name} needs more info: ${note}`,
   });
   if (deal.salesperson?.id) emitToUser(String(deal.salesperson.id), 'deal:needs_info', { deal: toDealSummary(updated), note });
-  ok(res, { deal: toDealDetail(updated) }, 'Sent back to salesperson');
+  ok(res, { deal: await detailOf(updated) }, 'Sent back to salesperson');
 });
 
 export const approveDeal = asyncHandler(async (req: Request, res: Response) => {
@@ -1136,7 +1138,7 @@ export const approveDeal = asyncHandler(async (req: Request, res: Response) => {
     } else await announceReadyForFi(updated);
   } else if (updated) await offerNext(updated._id as Types.ObjectId);
   const fresh = await DealDeskDeal.findById(deal._id);
-  ok(res, { deal: toDealDetail(fresh) }, 'Approved for F&I');
+  ok(res, { deal: await detailOf(fresh) }, 'Approved for F&I');
 });
 
 export const claimHandler = asyncHandler(async (req: Request, res: Response) => {
@@ -1144,7 +1146,7 @@ export const claimHandler = asyncHandler(async (req: Request, res: Response) => 
   if (!permissionsFor(deal, actor, roles).claim) throw new ApiError(403, 'Only Finance Managers can claim deals.');
   await claimDeal(String(deal._id), actor, { isManager: roles.isManager });
   const fresh = await DealDeskDeal.findById(deal._id);
-  ok(res, { deal: toDealDetail(fresh), permissions: permissionsFor(fresh, actor, roles) }, 'Deal claimed — it’s yours');
+  ok(res, { deal: await detailOf(fresh), permissions: permissionsFor(fresh, actor, roles) }, 'Deal claimed — it’s yours');
 });
 
 export const takeSalespersonHandler = asyncHandler(async (req: Request, res: Response) => {
@@ -1155,20 +1157,20 @@ export const takeSalespersonHandler = asyncHandler(async (req: Request, res: Res
   if (!existing) throw new ApiError(404, 'Deal not found');
   await assertCanView(actor, roles, existing);
   const deal = await takeDealSalesperson(actor, id);
-  ok(res, { deal: toDealDetail(deal), permissions: permissionsFor(deal, actor, roles) }, 'Deal claimed — it’s yours');
+  ok(res, { deal: await detailOf(deal), permissions: permissionsFor(deal, actor, roles) }, 'Deal claimed — it’s yours');
 });
 
 export const acceptOfferHandler = asyncHandler(async (req: Request, res: Response) => {
   const { deal, actor } = await loadDeal(req);
   const updated = await acceptOffer(String(deal._id), actor);
-  ok(res, { deal: toDealDetail(updated) }, 'Deal accepted');
+  ok(res, { deal: await detailOf(updated) }, 'Deal accepted');
 });
 
 export const declineOfferHandler = asyncHandler(async (req: Request, res: Response) => {
   const { deal, actor } = await loadDeal(req);
   await declineOffer(String(deal._id), actor);
   const fresh = await DealDeskDeal.findById(deal._id);
-  ok(res, { deal: toDealDetail(fresh) }, 'Passed to the next Finance Manager');
+  ok(res, { deal: await detailOf(fresh) }, 'Passed to the next Finance Manager');
 });
 
 export const releaseHandler = asyncHandler(async (req: Request, res: Response) => {
@@ -1177,7 +1179,7 @@ export const releaseHandler = asyncHandler(async (req: Request, res: Response) =
   const reason = z.object({ reason: z.string().max(500).optional() }).parse(req.body || {}).reason;
   await releaseDeal(String(deal._id), actor, reason);
   const fresh = await DealDeskDeal.findById(deal._id);
-  ok(res, { deal: toDealDetail(fresh) }, 'Released to the F&I queue');
+  ok(res, { deal: await detailOf(fresh) }, 'Released to the F&I queue');
 });
 
 export const changeStage = asyncHandler(async (req: Request, res: Response) => {
@@ -1199,6 +1201,8 @@ export const changeStage = asyncHandler(async (req: Request, res: Response) => {
   const signedSet: Record<string, unknown> = {};
   let dcDealNumber: number | undefined;
   if (to === 'signed') {
+    const { assertFinanceManagerForSigned } = await import('../services/dealDesk/signedFm');
+    assertFinanceManagerForSigned(deal);
     dcDealNumber = parseDcDealNumber(body.dcDealNumber ?? body.dcDealId);
     signedSet.dcDealNumber = dcDealNumber;
     signedSet['externalRefs.dealersCloud.dealId'] = String(dcDealNumber);
@@ -1222,7 +1226,7 @@ export const changeStage = asyncHandler(async (req: Request, res: Response) => {
   });
   if (wasInFi && (to === 'signed' || to === 'cancelled')) await onLeaveFi(deal);
   if (wasOffered) emitToUser(wasOffered, 'offer:cleared', { dealId: String(deal._id), reason: 'withdrawn' });
-  ok(res, { deal: toDealDetail(updated) }, 'Deal updated');
+  ok(res, { deal: await detailOf(updated) }, 'Deal updated');
 });
 
 /** Desk reviewers, managers, and admins can move a deal to an earlier stage. */
@@ -1267,7 +1271,7 @@ export const moveStageBack = asyncHandler(async (req: Request, res: Response) =>
   if (from === 'signed') await reattachFm(deal);
   if (offerHolder) emitToUser(offerHolder, 'offer:cleared', { dealId: String(deal._id), reason: 'withdrawn' });
   queueAutoAdvance(updated?._id);
-  ok(res, { deal: toDealDetail(updated), permissions: permissionsFor(updated, actor, roles) }, `Moved back to ${STAGE_LABELS[target]}`);
+  ok(res, { deal: await detailOf(updated), permissions: permissionsFor(updated, actor, roles) }, `Moved back to ${STAGE_LABELS[target]}`);
 });
 
 /**
@@ -1280,6 +1284,8 @@ export const undoFunded = asyncHandler(async (req: Request, res: Response) => {
   const { reason } = z.object({ reason: z.string().trim().min(3, 'Say why it’s being undone.').max(500) }).parse(req.body || {});
   if (deal.stage !== 'funded') throw new ApiError(409, 'Only a funded deal can be undone.');
   if (!permissionsFor(deal, actor, roles).undoFunded) throw new ApiError(403, 'Only an admin can undo Funded.');
+  const { assertFinanceManagerForSigned } = await import('../services/dealDesk/signedFm');
+  assertFinanceManagerForSigned(deal);
   const updated = await transition(deal, 'signed', actor, {
     force: true,
     // also clears a "closed as sold/declined" marker, if your build has one
@@ -1288,7 +1294,7 @@ export const undoFunded = asyncHandler(async (req: Request, res: Response) => {
     meta: { reason },
     systemMessage: `${actor.name} (admin) undid Funded — the deal is back to Signed. Reason: ${reason}`,
   });
-  ok(res, { deal: toDealDetail(updated), permissions: permissionsFor(updated, actor, roles) }, 'Back to Signed');
+  ok(res, { deal: await detailOf(updated), permissions: permissionsFor(updated, actor, roles) }, 'Back to Signed');
 });
 
 export const revealSsn = asyncHandler(async (req: Request, res: Response) => {
@@ -1350,7 +1356,7 @@ export const uploadDocument = asyncHandler(async (req: Request, res: Response) =
   const noted = (await refreshStoredFundingNotes(String(deal._id)).catch(() => null)) || deal;
   emitDealChanged(noted, 'document_uploaded');
   queueAutoAdvance(noted._id);
-  ok(res, { deal: toDealDetail(noted) }, 'Document uploaded', 201);
+  ok(res, { deal: await detailOf(noted) }, 'Document uploaded', 201);
 });
 
 export const getDocument = asyncHandler(async (req: Request, res: Response) => {
@@ -1384,7 +1390,7 @@ export const deleteDocument = asyncHandler(async (req: Request, res: Response) =
   const noted = (await refreshStoredFundingNotes(String(deal._id)).catch(() => null)) || deal;
   emitDealChanged(noted, 'document_deleted');
   queueAutoAdvance(noted._id);
-  ok(res, { deal: toDealDetail(noted) }, 'Document removed');
+  ok(res, { deal: await detailOf(noted) }, 'Document removed');
 });
 
 /* ───────────────────────── delete draft ───────────────────────── */
@@ -1873,7 +1879,7 @@ export const assignDealHandler = asyncHandler(async (req: Request, res: Response
 
   const updated = await assignDeal(String(deal._id), role, target, actor, { note, force: role === 'fm' && deal.stage === 'structured' });
   const fresh = (await DealDeskDeal.findById(deal._id)) || updated;
-  ok(res, { deal: toDealDetail(fresh), permissions: permissionsFor(fresh, actor, roles) }, `Assigned to ${target.name}`);
+  ok(res, { deal: await detailOf(fresh), permissions: permissionsFor(fresh, actor, roles) }, `Assigned to ${target.name}`);
 });
 
 export const selectLenderHandler = asyncHandler(async (req: Request, res: Response) => {
@@ -1889,7 +1895,7 @@ export const selectLenderHandler = asyncHandler(async (req: Request, res: Respon
     const noted = updated ? (await refreshStoredFundingNotes(String(updated._id)).catch(() => null)) || updated : updated;
     emitDealChanged(noted, 'lender_selected');
     queueAutoAdvance(noted?._id);
-    return ok(res, { deal: toDealDetail(noted) }, 'Lender choice cleared');
+    return ok(res, { deal: await detailOf(noted) }, 'Lender choice cleared');
   }
 
   const plain: any = deal.toObject();
@@ -1910,7 +1916,7 @@ export const selectLenderHandler = asyncHandler(async (req: Request, res: Respon
   const noted = updated ? (await refreshStoredFundingNotes(String(updated._id)).catch(() => null)) || updated : updated;
   emitDealChanged(noted, 'lender_selected');
   queueAutoAdvance(noted?._id);
-  ok(res, { deal: toDealDetail(noted) }, `${match.name} selected`);
+  ok(res, { deal: await detailOf(noted) }, `${match.name} selected`);
 });
 
 /** Move a deal back one stage so an earlier step can be corrected. */
@@ -1951,7 +1957,7 @@ export const backStepHandler = asyncHandler(async (req: Request, res: Response) 
   if (offerHolder) emitToUser(offerHolder, 'offer:cleared', { dealId: String(deal._id), reason: 'withdrawn' });
   if (from === 'picked_up' && deal.reviewer?.id && String(deal.reviewer.id) !== actor.id) emitToUser(String(deal.reviewer.id), 'deal:unassigned', { deal: toDealSummary(updated), role: 'reviewer' });
   queueAutoAdvance(updated?._id);
-  ok(res, { deal: toDealDetail(updated), permissions: permissionsFor(updated, actor, roles) }, `Moved back to ${STAGE_LABELS[to]}`);
+  ok(res, { deal: await detailOf(updated), permissions: permissionsFor(updated, actor, roles) }, `Moved back to ${STAGE_LABELS[to]}`);
 });
 
 /** Printable summary: four square, line-by-line computation, lender, ratios. */

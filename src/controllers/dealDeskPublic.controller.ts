@@ -235,6 +235,8 @@ export const submitWebDeal = asyncHandler(async (req: Request, res: Response) =>
   await logEvent(deal, null, 'web_submitted', { origin: req.headers.origin, creditBand: body.financing.creditBand });
   await postSystemMessage(deal, `New online purchase from the website: ${body.customer.firstName} ${body.customer.lastName}${body.wantsDeposit ? ' — wants to place a deposit' : ''}.`);
   emitDealChanged(deal, 'created');
+  const { attachDcContractedAlert } = await import('../services/dealDesk/dcContractedAlert');
+  await attachDcContractedAlert(deal);
   emitToStaff(String(orgId), 'deal:web', toDealSummary(deal));
 
   res.status(201).json(

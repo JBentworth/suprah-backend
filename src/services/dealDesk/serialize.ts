@@ -13,6 +13,7 @@ import { maskSsn } from './pii';
 import { tradeCredit, tradeTotals, type DealTrade } from './trades';
 import { duplicateStockWarningEnabled } from './duplicateStock';
 import type { DuplicateStockHit } from './duplicateStock';
+import { dcContractedAlertDto } from './dcContractedAlert';
 
 const idOf = (v: any) => (v ? String(v) : undefined);
 
@@ -227,6 +228,12 @@ export function toDealSummary(d: any, options?: { hasDuplicateStock?: boolean })
     updatedAt: d.updatedAt,
     lastActivityAt: d.lastActivityAt,
     smsConsent: smsConsentBadge(d),
+    /**
+     * Draft or open deal whose VIN, or customer name plus phone/email, matches
+     * a DealersCloud deal stored as Contracted. Alert only — stage is unchanged.
+     * Null when nothing matches, or when no contracted snapshots have been fed yet.
+     */
+    dcContractedAlert: dcContractedAlertDto(d),
     ...autoAdvanceFields(d),
     ...autoAdvanceHoldFields(d),
     ...alternativesFields(d),

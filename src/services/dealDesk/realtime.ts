@@ -44,25 +44,34 @@ export function emitDealChanged(deal: any, reason = 'updated') {
   if (deal.salesperson?.id) targets.push(rooms.user(String(deal.salesperson.id)));
   if (deal.createdBy?.id && String(deal.createdBy.id) !== String(deal.salesperson?.id)) targets.push(rooms.user(String(deal.createdBy.id)));
   const send = (summary: ReturnType<typeof toDealSummary>) => safeEmit(targets, 'deal:upsert', { reason, deal: summary });
-  if (!duplicateStockWarningEnabled()) {
-    send(toDealSummary(deal));
-    return;
-  }
-  // No stock number means there is nothing to match, so the card can update immediately.
-  if (!normalizeStockNumber(deal.vehicle?.stockNumber)) {
-    send(toDealSummary(deal, { hasDuplicateStock: false }));
-    return;
-  }
-  void findOpenDuplicateStock({
-    organizationId: deal.organizationId,
-    stockNumber: deal.vehicle?.stockNumber,
-    excludeDealId: deal._id,
-  })
-    .then((rows) => send(toDealSummary(deal, { hasDuplicateStock: rows.length > 0 })))
-    .catch((err) => {
+  const emitSummary = async () => {
+    const { attachDcContractedAlert } = await import('./dcContractedAlert');
+    await attachDcContractedAlert(deal);
+    if (!duplicateStockWarningEnabled()) {
+      send(toDealSummary(deal));
+      return;
+    }
+    // No stock number means there is nothing to match, so the card can update immediately.
+    if (!normalizeStockNumber(deal.vehicle?.stockNumber)) {
+      send(toDealSummary(deal, { hasDuplicateStock: false }));
+      return;
+    }
+    try {
+      const rows = await findOpenDuplicateStock({
+        organizationId: deal.organizationId,
+        stockNumber: deal.vehicle?.stockNumber,
+        excludeDealId: deal._id,
+      });
+      send(toDealSummary(deal, { hasDuplicateStock: rows.length > 0 }));
+    } catch (err) {
       console.error('[deal-desk] duplicate stock lookup failed', err);
       send(toDealSummary(deal, { hasDuplicateStock: false }));
-    });
+    }
+  };
+  void emitSummary().catch((err) => {
+    console.error('[deal-desk] deal change emit failed', err);
+    send(toDealSummary(deal));
+  });
 }
 
 export function emitDealMessage(message: any) {

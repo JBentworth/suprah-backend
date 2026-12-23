@@ -65,6 +65,8 @@ export async function countOpenDuplicateStock(
 
 /** Queue summaries. When the warning is off, this is toDealSummary and nothing else. */
 export async function summarizeDeals(organizationId: unknown, deals: any[]): Promise<any[]> {
+  const { attachDcContractedAlerts } = await import('./dcContractedAlert');
+  await attachDcContractedAlerts(organizationId, deals);
   if (!duplicateStockWarningEnabled()) return deals.map((deal) => toDealSummary(deal));
   try {
     const counts = await countOpenDuplicateStock(organizationId, deals);
