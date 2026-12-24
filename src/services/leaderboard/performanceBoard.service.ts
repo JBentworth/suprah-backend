@@ -859,6 +859,17 @@ async function buildFinanceLane(
     : [];
   const leadVehicleById = new Map((leadVehicles as any[]).map((row) => [String(row._id), row]));
 
+  const leadIds = (deals as any[]).map((deal) => deal.customer?.leadId).filter(Boolean);
+  const linkedLeads = leadIds.length
+    ? await Lead.find({ _id: { $in: leadIds }, organizationId: orgObjectId }).select('location vehicle vehicleId').lean()
+    : [];
+  const leadById = new Map((linkedLeads as any[]).map((lead) => [String(lead._id), lead]));
+  const leadVehicleIds = (linkedLeads as any[]).map((lead) => lead.vehicleId).filter(Boolean);
+  const leadVehicles = leadVehicleIds.length
+    ? await Vehicle.find({ _id: { $in: leadVehicleIds } }).select('dealerCity stockNumber').lean()
+    : [];
+  const leadVehicleById = new Map((leadVehicles as any[]).map((row) => [String(row._id), row]));
+
   const feedback = await CustomerFeedback.find({
     organizationId: orgId,
     status: 'answered',
