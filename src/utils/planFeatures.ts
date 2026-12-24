@@ -106,6 +106,9 @@ export const PLAN_GATED_ROUTES: GatedRoute[] = [
   // Every Autrix AI tool.
   // Its reminders feed the CRM dashboard on every plan (calendar, feeds, team chat), so they stay open.
   { prefix: '/supraleo', signIn: 'crm', feature: 'autrix_ai', except: ['/reminders'] },
+  // Staff assistant uses the same Autrix AI plan. Status stays readable so the
+  // CRM can hide the feature cleanly; dashboard reminders live on /crm/dashboard.
+  { prefix: '/crm/staff-assistant', signIn: 'crm', feature: 'autrix_ai', except: ['/status'] },
   { prefix: '/crm/ai-agent-tasks', signIn: 'crm', feature: 'autrix_ai' },
   { prefix: '/crm/ai-coaching', signIn: 'crm', feature: 'autrix_ai' },
   { prefix: '/crm/ai-modes', signIn: 'crm', feature: 'autrix_ai' },

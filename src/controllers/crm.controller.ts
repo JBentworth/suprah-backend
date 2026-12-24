@@ -18,6 +18,11 @@ import {
   suspendLinkedMainAccount,
   restoreLinkedMainAccount,
 } from "../services/offboardMainAccount.service";
+import {
+  archiveStaffAssistantSeatOnOffboard,
+  detachStaffAssistantSeatOnUserDelete,
+  ownerNameForStaffAssistant,
+} from "../services/staffAssistant/offboard.service";
 import Organization from "../models/Organization.model";
 import {
   hasConfiguredAiModes,
@@ -1672,6 +1677,13 @@ const deleteUser = asyncHandler(async (req: Request, res: Response) => {
   if (!user) throw new ApiError(404, "User not found");
 
   const deletedAt = new Date();
+  await detachStaffAssistantSeatOnUserDelete({
+    organizationId: user.organizationId,
+    crmUserId: user._id,
+    ownerDisplayName: ownerNameForStaffAssistant(user),
+    actorCrmUserId: actor._id,
+    actorDisplayName: ownerNameForStaffAssistant(actor),
+  });
   await TimeproofArchive.findByIdAndUpdate(
     user._id,
     {
@@ -1841,6 +1853,13 @@ const offboardUser = asyncHandler(async (req: Request, res: Response) => {
   user.isOffboarded = true;
   user.offboardedAt = new Date();
   await user.save({ validateModifiedOnly: true });
+  await archiveStaffAssistantSeatOnOffboard({
+    organizationId: user.organizationId,
+    crmUserId: user._id,
+    ownerDisplayName: ownerNameForStaffAssistant(user),
+    actorCrmUserId: actor._id,
+    actorDisplayName: ownerNameForStaffAssistant(actor),
+  });
   revokeUserTrayDevices(user._id, "user_offboarded").catch(() => {});
 
   await TimeproofArchive.findByIdAndUpdate(
