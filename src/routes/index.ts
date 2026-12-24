@@ -28,6 +28,8 @@ import driverPayoutRoute from "./driverPayout.routes";
 import leadRoute from "./lead.route";
 import orgLeadRoute from "./orgLead.route";
 import crmRoute from "./crm.route";
+import staffAssistantRoute from "./staffAssistant.route";
+import crmDashboardRoute from "./crmDashboard.route";
 import serviceRoute from "./service.route";
 import ownedVehicleRoute from "./ownedVehicle.route";
 import walletRoute from "./wallet.route";
@@ -422,6 +424,16 @@ const defaultRoutes = [
   {
     path: "/crm/hr/time-off",
     route: timeOffRoute,
+  },
+  // Staff assistant and dashboard reminders must stay ABOVE "/crm" so
+  // crm.route does not swallow these paths.
+  {
+    path: "/crm/staff-assistant",
+    route: staffAssistantRoute,
+  },
+  {
+    path: "/crm/dashboard",
+    route: crmDashboardRoute,
   },
   {
     path: "/crm",
