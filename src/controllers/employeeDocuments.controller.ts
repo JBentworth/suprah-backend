@@ -51,6 +51,11 @@ export const createAssignments = asyncHandler(async (req: Request, res: Response
   res.status(201).json({ success: true, data });
 });
 
+export const updateAssignmentAccess = asyncHandler(async (req: Request, res: Response) => {
+  const assignment = await docs.updateAssignmentAccess(actor(req), req.params.id, req.body || {});
+  res.json({ success: true, data: { assignment } });
+});
+
 export const listMine = asyncHandler(async (req: Request, res: Response) => {
   const assignments = await docs.listMyAssignments(actor(req));
   res.json({ success: true, data: { assignments } });
@@ -84,6 +89,16 @@ export const voidAssignment = asyncHandler(async (req: Request, res: Response) =
 export const remindAssignment = asyncHandler(async (req: Request, res: Response) => {
   const assignment = await docs.remindAssignment(actor(req), req.params.id);
   res.json({ success: true, data: { assignment } });
+});
+
+export const sendAssignmentSms = asyncHandler(async (req: Request, res: Response) => {
+  const data = await docs.sendAssignmentSms(actor(req), req.params.id, req.body || {});
+  res.json({ success: true, data });
+});
+
+export const getSigningLink = asyncHandler(async (req: Request, res: Response) => {
+  const data = await docs.getAssignmentSigningLink(actor(req), req.params.id);
+  res.json({ success: true, data });
 });
 
 export const streamAssignmentPdf = asyncHandler(async (req: Request, res: Response) => {

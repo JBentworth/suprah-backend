@@ -31,11 +31,14 @@ router.get('/assignments', c.listAssignments);
 router.post('/assignments', c.createAssignments);
 router.get('/my', c.listMine);
 router.get('/assignments/:id', c.getAssignment);
+router.patch('/assignments/:id/access', c.updateAssignmentAccess);
 router.patch('/assignments/:id/draft', c.saveDraft);
 router.post('/assignments/:id/submit', c.submitAssignment);
 router.post('/assignments/:id/countersign', c.countersignAssignment);
 router.post('/assignments/:id/void', c.voidAssignment);
 router.post('/assignments/:id/remind', c.remindAssignment);
+router.post('/assignments/:id/send-sms', c.sendAssignmentSms);
+router.get('/assignments/:id/signing-link', c.getSigningLink);
 router.get('/assignments/:id/pdf', c.streamAssignmentPdf);
 
 export default router;

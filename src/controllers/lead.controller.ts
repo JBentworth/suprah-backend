@@ -25,7 +25,7 @@ import {
 import { getSocketIO, emitToUser } from '../utils/socketEmitter';
 import OrgLeadConfig from '../models/OrgLeadConfig.model';
 import LeadInquiry from '../models/LeadInquiry.model';
-import { normalizeIdentityEmail } from '../utils/contactIdentity';
+import { contactIdentity, normalizeIdentityEmail } from '../utils/contactIdentity';
 import { decrypt, encrypt } from '../utils/crypto';
 import { cacheService } from '../services/cache.service';
 import { ApiError } from '../utils/ApiError';
@@ -34,7 +34,7 @@ import { inventoryVehicleForLead, leadVehicleFieldsFrom, leadVehicleLabel } from
 import Customer from '../models/Customer.model';
 import { buildLeadSearchCondition } from '../utils/leadSearch';
 import { customerAreaFilterCondition, leadCustomerArea, postalAddressLine } from '../utils/customerArea';
-import { LEAD_STATUS_CATEGORIES, LIFECYCLE_TERMINAL_STATUSES, NOT_A_LEAD_STATUS, UNANSWERED_LEAD_STATUSES, countedLeadFilter, isContactRestrictedStatus, leadStatusBucketCondition } from '../constants/leadStatus';
+import { LIFECYCLE_TERMINAL_STATUSES, NOT_A_LEAD_STATUS, UNANSWERED_LEAD_STATUSES, countedLeadFilter, isContactRestrictedStatus, leadInboxStatusCondition, leadStatusBucketCondition } from '../constants/leadStatus';
 import {
   assertContactAllowed,
   isContactRestrictedError,
@@ -66,12 +66,13 @@ import { stockLetterCountsFrom, stockLetterCountsStages, stockLetterFilterCondit
 import { claimUnassignedLeadSafely } from '../services/leadAutoAssign.service';
 import { clearSplitAfterOwnerChange, isSoldStatus, setLeadSplit } from '../services/leadSplit.service';
 import { leadOnlineRepPayload, setLeadOnlineRep } from '../services/leadOnlineRep.service';
-import { leadPersonCondition } from '../utils/leadAssignees';
+import { leadOnlineRepFilterCondition, leadPersonMatchCondition, leadSalesRepFilterCondition } from '../utils/leadAssignees';
 import { onlineTeamUserIds } from '../utils/leadRepSlot';
-import { LEAD_INBOX_SCOPE, TAKE_OVER_REFUSED_MESSAGE, inboxScopeCondition, isPlainSalesRep, salesRepTakeOverFilter, type LeadViewer } from '../utils/leadRepAccess';
+import { resolveLeadPersonMatch, resolveLeadViewerIdentity, type LeadViewer } from '../utils/leadRepAccess';
 import { ensureSoldCreditSaved, entersSoldGroup, saveSoldCredit } from '../services/leadSoldCredit.service';
 import { attemptedToContactEnabled, replyStatusChange } from '../services/contactAttempt.service';
 import { canMergeLeads } from '../services/leadIntakeReview.service';
+import { findOpenContactMatches } from '../services/leadDuplicateCombine.service';
 import { getCompanyDayRange } from '../utils/companyTimezone';
 import {
   campaignDateCondition,
@@ -204,6 +205,64 @@ function parseDateOnlyBoundary(value: unknown, boundary: 'start' | 'end'): Date 
 
   const range = getCompanyDayRange(trimmed);
   return boundary === 'start' ? range.start : new Date(range.end.getTime() - 1);
+}
+
+const NOT_APPOINTMENT_ENTRIES = ['event', 'task', 'reminder'];
+
+type ListAppointment = { leadId?: unknown; startTime?: Date | null; createdAt?: Date | null; status?: string | null };
+
+function dateRangeCondition(from: Date | null, to: Date | null): Record<string, Date> | null {
+  if (!from && !to) return null;
+  return { ...(from ? { $gte: from } : {}), ...(to ? { $lte: to } : {}) };
+}
+
+async function leadIdsWithAppointmentIn(orgId: string, field: 'startTime' | 'createdAt', range: Record<string, Date>) {
+  return Appointment.distinct('leadId', {
+    organizationId: orgId,
+    [field]: range,
+    status: { $ne: 'cancelled' },
+    entryType: { $nin: NOT_APPOINTMENT_ENTRIES },
+    leadId: { $ne: null },
+  });
+}
+
+function isBetterListAppointment(candidate: ListAppointment, current: ListAppointment, now: number) {
+  const at = new Date(candidate.startTime || 0).getTime();
+  const currentAt = new Date(current.startTime || 0).getTime();
+  const upcoming = at >= now;
+  if (upcoming !== currentAt >= now) return upcoming;
+  return upcoming ? at < currentAt : at > currentAt;
+}
+
+async function listAppointmentFields(orgId: string, leads: any[], now = Date.now()) {
+  const ids = leads.map((lead) => lead?._id).filter(Boolean);
+  const rows = ids.length
+    ? await Appointment.find({ organizationId: orgId, leadId: { $in: ids }, entryType: { $nin: NOT_APPOINTMENT_ENTRIES } })
+      .select('leadId startTime createdAt status')
+      .lean<ListAppointment[]>()
+    : [];
+  const linked = new Set<string>();
+  const picked = new Map<string, ListAppointment>();
+  for (const row of rows) {
+    const key = String(row.leadId);
+    linked.add(key);
+    if (row.status === 'cancelled' || !row.startTime) continue;
+    const current = picked.get(key);
+    if (!current || isBetterListAppointment(row, current, now)) picked.set(key, row);
+  }
+  return (lead: any) => {
+    const key = String(lead?._id);
+    const chosen = picked.get(key);
+    if (chosen) {
+      return { appointmentAt: chosen.startTime, appointmentBookedAt: chosen.createdAt || null, appointmentStatus: chosen.status || null };
+    }
+    const saved = !linked.has(key) && lead?.appointment?.date ? new Date(lead.appointment.date) : null;
+    return {
+      appointmentAt: saved && !Number.isNaN(saved.getTime()) ? saved : null,
+      appointmentBookedAt: null,
+      appointmentStatus: null,
+    };
+  };
 }
 
 function parseReminderThreshold(value: unknown) {
@@ -547,7 +606,8 @@ export async function sendLeadReplyEmail(
   );
 
   await Promise.all([touchLeadActivity(lead._id, orgId), options.skipEngagement ? undefined : touchLeadEngagement(lead._id)]);
-  await recordLeadAnswered(lead._id, orgId);
+  const { senderClearsNeedsReply } = await import('../utils/leadActivity');
+  if (senderClearsNeedsReply(userId)) await recordLeadAnswered(lead._id, orgId);
 
   return {
     gmailMessageId: sendResult?.data?.id || null,
@@ -906,12 +966,24 @@ export const getAllLeads = async (req: Request, res: Response) => {
     const campaignKinds = campaignKindsFor(leadTypeFilter);
     const dateFrom = parseDateOnlyBoundary(req.query.dateFrom, 'start');
     const dateTo = parseDateOnlyBoundary(req.query.dateTo, 'end');
+    const appointmentFrom = parseDateOnlyBoundary(req.query.appointmentFrom, 'start');
+    const appointmentTo = parseDateOnlyBoundary(req.query.appointmentTo, 'end');
+    const bookedFrom = parseDateOnlyBoundary(req.query.bookedFrom, 'start');
+    const bookedTo = parseDateOnlyBoundary(req.query.bookedTo, 'end');
 
-    if ((req.query.dateFrom && !dateFrom) || (req.query.dateTo && !dateTo)) {
+    if (
+      (req.query.dateFrom && !dateFrom) || (req.query.dateTo && !dateTo) ||
+      (req.query.appointmentFrom && !appointmentFrom) || (req.query.appointmentTo && !appointmentTo) ||
+      (req.query.bookedFrom && !bookedFrom) || (req.query.bookedTo && !bookedTo)
+    ) {
       return res.status(400).json({ message: 'Date filters must use YYYY-MM-DD format' });
     }
 
-    if (dateFrom && dateTo && dateFrom.getTime() > dateTo.getTime()) {
+    if (
+      (dateFrom && dateTo && dateFrom.getTime() > dateTo.getTime()) ||
+      (appointmentFrom && appointmentTo && appointmentFrom.getTime() > appointmentTo.getTime()) ||
+      (bookedFrom && bookedTo && bookedFrom.getTime() > bookedTo.getTime())
+    ) {
       return res.status(400).json({ message: 'Start date must be before or equal to end date' });
     }
 
@@ -935,14 +1007,7 @@ export const getAllLeads = async (req: Request, res: Response) => {
     if (searchCondition) appendLeadCondition(query, searchCondition);
 
     const statusGroup = typeof req.query.statusGroup === 'string' ? req.query.statusGroup : '';
-    if (status && status !== 'All') {
-      query.status = status;
-    } else if (statusGroup && Object.prototype.hasOwnProperty.call(LEAD_STATUS_CATEGORIES, statusGroup)) {
-      query.status = { $in: LEAD_STATUS_CATEGORIES[statusGroup as keyof typeof LEAD_STATUS_CATEGORIES] };
-    } else if (leadStatusBucketCondition(statusGroup)) {
-      query.status = leadStatusBucketCondition(statusGroup);
-    }
-    if (!query.status) query.status = { $ne: NOT_A_LEAD_STATUS };
+    query.status = leadInboxStatusCondition({ status, statusGroup, searching: Boolean(searchCondition) });
 
     if (assignedTo === 'unassigned') {
       query.assignedTo = null;
@@ -950,7 +1015,7 @@ export const getAllLeads = async (req: Request, res: Response) => {
       if (!mongoose.isValidObjectId(assignedTo)) {
         return res.status(400).json({ message: 'Pick a team member from the list' });
       }
-      appendLeadCondition(query, leadPersonCondition(assignedTo));
+      appendLeadCondition(query, leadPersonMatchCondition(await resolveLeadPersonMatch(String(orgId), assignedTo)));
     }
 
     const salesRepFilter = typeof req.query.salesRep === 'string' ? req.query.salesRep.trim() : '';
@@ -961,7 +1026,7 @@ export const getAllLeads = async (req: Request, res: Response) => {
       appendLeadCondition(query, { assignedTo: null });
     } else if (salesRepFilter) {
       if (!isRepFilterId(salesRepFilter)) return res.status(400).json({ message: 'Pick a team member from the list' });
-      appendLeadCondition(query, { $or: [{ assignedTo: salesRepFilter }, { 'splitRep.userId': salesRepFilter }] });
+      appendLeadCondition(query, leadSalesRepFilterCondition(await resolveLeadPersonMatch(String(orgId), salesRepFilter)));
     }
     if (onlineRepFilter === ASSIGNED_REP_FILTER) {
       appendLeadCondition(query, { onlineRep: { $exists: true, $ne: null } });
@@ -969,14 +1034,22 @@ export const getAllLeads = async (req: Request, res: Response) => {
       appendLeadCondition(query, { onlineRep: null });
     } else if (onlineRepFilter) {
       if (!isRepFilterId(onlineRepFilter)) return res.status(400).json({ message: 'Pick a team member from the list' });
-      appendLeadCondition(query, { onlineRep: onlineRepFilter });
+      appendLeadCondition(query, leadOnlineRepFilterCondition(await resolveLeadPersonMatch(String(orgId), onlineRepFilter)));
     }
-    const inboxScope = searchCondition ? null : await leadInboxScope(req);
-    if (inboxScope) appendLeadCondition(query, inboxScope);
 
     const handledBy = typeof req.query.handledBy === 'string' ? req.query.handledBy.trim() : '';
     if (handledBy) {
       appendLeadCondition(query, { _id: { $in: await leadIdsHandledBy(String(orgId), handledBy) } });
+    }
+
+    const appointmentRange = dateRangeCondition(appointmentFrom, appointmentTo);
+    if (appointmentRange) {
+      appendLeadCondition(query, { _id: { $in: await leadIdsWithAppointmentIn(String(orgId), 'startTime', appointmentRange) } });
+    }
+
+    const bookedRange = dateRangeCondition(bookedFrom, bookedTo);
+    if (bookedRange) {
+      appendLeadCondition(query, { _id: { $in: await leadIdsWithAppointmentIn(String(orgId), 'createdAt', bookedRange) } });
     }
 
     const customerAreaCondition = typeof req.query.customerArea === 'string' ? customerAreaFilterCondition(req.query.customerArea) : null;
@@ -1141,7 +1214,10 @@ export const getAllLeads = async (req: Request, res: Response) => {
         .lean();
     }
 
-    const leadStores = await activeLeadStores(orgId);
+    const [leadStores, appointmentFieldsFor] = await Promise.all([
+      activeLeadStores(orgId),
+      listAppointmentFields(String(orgId), leads),
+    ]);
     const normalizedLeads = leads.map((lead: any) => {
       const isDemoLead = isGenuineDemoLead(lead.source, lead.phone);
       const normalized = normalizeLeadSourceForDisplay({
@@ -1151,7 +1227,7 @@ export const getAllLeads = async (req: Request, res: Response) => {
       });
       const storeName = storeForLabel(leadStores, lead.location) || (typeof lead.location === 'string' ? lead.location.trim() : '') || null;
       const campaign = campaignSummary(lead, campaignKinds || undefined);
-      return { ...lead, source: normalized.source, sourceProvider: normalized.sourceProvider, isDemoLead, storeName, campaign, customerArea: leadCustomerArea(lead), needsReplySince: leadNeedsReplySince(lead) };
+      return { ...lead, source: normalized.source, sourceProvider: normalized.sourceProvider, isDemoLead, storeName, campaign, customerArea: leadCustomerArea(lead), needsReplySince: leadNeedsReplySince(lead), ...appointmentFieldsFor(lead) };
     });
 
     res.json(
@@ -1183,13 +1259,10 @@ export const getLeadStatusCounts = async (req: Request, res: Response) => {
 
     const match: Record<string, unknown> = { organizationId: new mongoose.Types.ObjectId(orgId), 'combinedInto.leadId': { $exists: false } };
     if (req.query.mine === 'true') {
-      const viewerId = await viewerUserId(req);
-      if (!mongoose.isValidObjectId(viewerId)) return res.json(new ApiResponse(200, { counts: {} }));
-      const viewer = new mongoose.Types.ObjectId(viewerId);
-      match.$or = leadPersonCondition(viewer).$or;
+      const identity = await resolveLeadViewerIdentity(String(orgId), await leadViewer(req));
+      if (!identity.ids.length && !(identity.names || []).length) return res.json(new ApiResponse(200, { counts: {} }));
+      match.$or = (leadPersonMatchCondition(identity) as any).$or;
     }
-    const inboxScope = await leadInboxScope(req);
-    if (inboxScope) match.$and = [inboxScope];
 
     const results = await Lead.aggregate([
       { $match: match },
@@ -1221,9 +1294,8 @@ export const getLeadLocationCounts = async (req: Request, res: Response) => {
       });
     }
 
-    const inboxScope = await leadInboxScope(req);
     const results = await Lead.aggregate([
-      { $match: { organizationId: new mongoose.Types.ObjectId(orgId), ...countedLeadFilter(), ...(inboxScope ? { $and: [inboxScope] } : {}) } },
+      { $match: { organizationId: new mongoose.Types.ObjectId(orgId), ...countedLeadFilter() } },
       {
         $group: {
           _id: {
@@ -1263,9 +1335,8 @@ export const getLeadTypeCounts = async (req: Request, res: Response) => {
     if (!orgId || !mongoose.isValidObjectId(orgId)) {
       return res.status(400).json({ message: 'Organization context missing' });
     }
-    const inboxScope = await leadInboxScope(req);
     const [row] = await Lead.aggregate([
-      { $match: { organizationId: new mongoose.Types.ObjectId(orgId), ...countedLeadFilter(), ...(inboxScope ? { $and: [inboxScope] } : {}) } },
+      { $match: { organizationId: new mongoose.Types.ObjectId(orgId), ...countedLeadFilter() } },
       { $group: leadTypeCountsGroup() },
     ]);
     res.json(new ApiResponse(200, { counts: leadTypeCountsFromGroup(row) }));
@@ -1281,9 +1352,8 @@ export const getLeadStockCounts = async (req: Request, res: Response) => {
     if (!orgId || !mongoose.isValidObjectId(orgId)) {
       return res.status(400).json({ message: 'Organization context missing' });
     }
-    const inboxScope = await leadInboxScope(req);
     const rows = await Lead.aggregate([
-      { $match: { organizationId: new mongoose.Types.ObjectId(orgId), ...countedLeadFilter(), ...(inboxScope ? { $and: [inboxScope] } : {}) } },
+      { $match: { organizationId: new mongoose.Types.ObjectId(orgId), ...countedLeadFilter() } },
       ...stockLetterCountsStages,
     ]);
     res.json(new ApiResponse(200, { counts: stockLetterCountsFrom(rows) }));
@@ -1299,25 +1369,34 @@ export const getAssignedNewCount = async (req: Request, res: Response) => {
     if (!orgId) {
       return res.status(400).json({ message: 'Organization context missing' });
     }
-    const viewerId = await viewerUserId(req);
-    if (!mongoose.isValidObjectId(viewerId)) {
+    const identity = await resolveLeadViewerIdentity(String(orgId), await leadViewer(req));
+    if (!identity.ids.length && !(identity.names || []).length) {
       return res.json(new ApiResponse(200, { count: 0, total: 0, open: 0 }));
     }
+    const mine = leadPersonMatchCondition(identity);
+    const unseen = identity.ids.length
+      ? { $expr: { $in: [{ $convert: { input: '$assignmentUnseenBy', to: 'string', onError: '', onNull: '' } }, identity.ids] } }
+      : { _id: { $in: [] } };
+    const assignedMine = identity.ids.length || (identity.names || []).length
+      ? { $or: [
+          ...(identity.ids.length ? [{ $expr: { $in: [{ $convert: { input: '$assignedTo', to: 'string', onError: '', onNull: '' } }, identity.ids] } }] : []),
+          ...((identity.names || []).length ? [{ $expr: { $in: [{ $toLower: { $trim: { input: { $convert: { input: '$assignedTo', to: 'string', onError: '', onNull: '' } } } } }, (identity.names || []).map((name) => name.toLowerCase())] } }] : []),
+        ] }
+      : { _id: { $in: [] } };
     const [count, total, open] = await Promise.all([
       Lead.countDocuments({
         organizationId: orgId,
-        assignedTo: viewerId,
-        assignmentUnseenBy: viewerId,
+        $and: [assignedMine, unseen],
         ...countedLeadFilter(),
       }),
       Lead.countDocuments({
         organizationId: orgId,
-        ...leadPersonCondition(viewerId),
+        ...mine,
         ...countedLeadFilter(),
       }),
       Lead.countDocuments({
         organizationId: orgId,
-        ...leadPersonCondition(viewerId),
+        ...mine,
         ...countedLeadFilter(),
         status: leadStatusBucketCondition('open'),
       }),
@@ -1335,12 +1414,10 @@ export const getRepSlotsHandler = async (req: Request, res: Response) => {
     if (!orgId || !mongoose.isValidObjectId(String(orgId))) {
       return res.status(400).json({ message: 'Organization context missing' });
     }
-    const [ids, viewer] = await Promise.all([onlineTeamUserIds(String(orgId)), leadViewer(req)]);
-    const me = viewer?.userId || '';
+    const [ids, me] = await Promise.all([onlineTeamUserIds(String(orgId)), viewerUserId(req)]);
     return res.json(new ApiResponse(200, {
       onlineRepIds: Array.from(ids),
       mySlot: me && ids.has(me) ? 'online' : 'sales',
-      limitedInbox: await isPlainSalesRep(String(orgId), viewer),
     }));
   } catch (error) {
     console.error('[ERROR] Error loading the rep spots:', error);
@@ -1876,10 +1953,6 @@ export const assignLead = async (req: Request, res: Response) => {
     if (Object.prototype.hasOwnProperty.call(body, 'expectedAssignedTo') && String(expectedAssignedTo || '') !== String(lead.assignedTo || '')) {
       return res.status(409).json({ message: 'This lead just changed. Refresh and try again.' });
     }
-    const takeOverFilter = await salesRepTakeOverFilter(String(orgId), lead, assignedTo, await leadViewer(req));
-    if (!takeOverFilter) {
-      return res.status(403).json({ message: TAKE_OVER_REFUSED_MESSAGE });
-    }
 
     let assigneeUser: IUser | null = null;
     if (assignedTo) {
@@ -1908,7 +1981,6 @@ export const assignLead = async (req: Request, res: Response) => {
         _id: lead._id,
         organizationId: orgId,
         assignedTo: previousAssignee ?? null,
-        ...takeOverFilter,
         ...(assigneeUser ? { onlineRep: movesOnline ? assigneeUser._id : { $ne: assigneeUser._id } } : {}),
       },
       {
@@ -2148,7 +2220,7 @@ export const updateLead = async (req: Request, res: Response) => {
 
 export const createInquiry = async (req: Request, res: Response) => {
   try {
-    const { firstName, lastName, email, phone, address, vehicle, comments, source, channel, location, note } = req.body;
+    const { firstName, lastName, email, phone, address, vehicle, comments, source, channel, location, note, duplicateCheck, addAnyway } = req.body;
     const user = req.user || req.crmUser;
     if (!user) throw new ApiError(401, 'Please authenticate');
     const userId = user._id;
@@ -2163,6 +2235,20 @@ export const createInquiry = async (req: Request, res: Response) => {
     const teamNote = typeof note === 'string' ? note.trim() : '';
     if (teamNote.length > 5000) {
       return res.status(400).json({ message: 'Note cannot exceed 5000 characters' });
+    }
+
+    if (duplicateCheck === true && addAnyway !== true) {
+      const matches = await findOpenContactMatches(String(req.orgId), contactIdentity({ email, phone })).catch((err) => {
+        logger.warn({ err, orgId: req.orgId }, 'Add Lead duplicate check failed');
+        return [];
+      });
+      if (matches.length) {
+        return res.status(409).json({
+          code: 'possible_duplicate',
+          message: 'This customer is already in your leads.',
+          matches,
+        });
+      }
     }
     const createdAt = new Date();
 
@@ -2296,13 +2382,13 @@ export const getNeedsReplyCount = async (req: Request, res: Response) => {
     if (!orgId) {
       return res.status(400).json({ message: 'Organization context missing' });
     }
-    const viewerId = await viewerUserId(req);
-    if (!mongoose.isValidObjectId(viewerId)) {
+    const identity = await resolveLeadViewerIdentity(String(orgId), await leadViewer(req));
+    if (!identity.ids.length && !(identity.names || []).length) {
       return res.json(new ApiResponse(200, { count: 0 }));
     }
     const count = await Lead.countDocuments({
       organizationId: orgId,
-      ...leadPersonCondition(viewerId),
+      ...leadPersonMatchCondition(identity),
       'followUp.awaitingReplySince': { $ne: null },
       status: { $nin: LIFECYCLE_TERMINAL_STATUSES },
       'combinedInto.leadId': { $exists: false },
@@ -2454,18 +2540,14 @@ async function leadRepActor(req: Request) {
     userId: userId || null,
     actorId: String(actor._id),
     name: String(actor.fullName || actor.name || actor.email || 'Team member'),
+    email: actor.email ? String(actor.email) : null,
     canManage,
   };
 }
 
 async function leadViewer(req: Request): Promise<LeadViewer | null> {
   const actor = await leadRepActor(req);
-  return actor ? { userId: actor.userId, canManage: actor.canManage, role: (req as any).crmUser?.role } : null;
-}
-
-async function leadInboxScope(req: Request): Promise<Record<string, unknown> | null> {
-  if (req.query?.listScope !== LEAD_INBOX_SCOPE) return null;
-  return inboxScopeCondition(String(req.orgId), await leadViewer(req));
+  return actor ? { userId: actor.userId, actorId: actor.actorId, canManage: actor.canManage, role: (req as any).crmUser?.role, name: actor.name, email: actor.email } : null;
 }
 
 export const setLeadOnlineRepHandler = async (req: Request, res: Response) => {
