@@ -97,7 +97,15 @@ jest.mock('../../src/models/Session.model', () => ({
       return { deletedCount };
     }),
     exists: jest.fn(async (query: Record<string, any>) => sessions.some((doc) => matches(doc, query))),
-    updateMany: jest.fn(async () => ({ modifiedCount: 0 })),
+    updateMany: jest.fn(async (query: Record<string, any>, update: Record<string, any>) => {
+      let modifiedCount = 0;
+      for (const doc of sessions) {
+        if (!matches(doc, query)) continue;
+        Object.assign(doc, update.$set || {});
+        modifiedCount += 1;
+      }
+      return { modifiedCount };
+    }),
   },
 }));
 
@@ -195,7 +203,7 @@ describe('persistent multi-device sessions', () => {
     }));
   });
 
-  it('does not revoke other devices when a rotated token is replayed after the grace window', async () => {
+  it('revokes only the replayed login family and leaves other devices signed in', async () => {
     process.env.AUTH_REFRESH_GRACE_SECONDS = '30';
     const user = makeUser();
     const desktop = await authService.handleOAuthCallback(user as any);
@@ -208,9 +216,9 @@ describe('persistent multi-device sessions', () => {
     await expect(authService.refreshTokens(desktop.refreshToken)).rejects.toMatchObject({
       statusCode: 401,
     });
-    await expect(authService.refreshTokens(rotated.refreshToken)).resolves.toEqual(expect.objectContaining({
-      accessToken: expect.any(String),
-    }));
+    await expect(authService.refreshTokens(rotated.refreshToken)).rejects.toMatchObject({
+      statusCode: 401,
+    });
     await expect(authService.refreshTokens(phone.refreshToken)).resolves.toEqual(expect.objectContaining({
       accessToken: expect.any(String),
     }));
