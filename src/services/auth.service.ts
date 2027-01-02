@@ -486,20 +486,14 @@ class AuthService {
     /**
      * Refresh tokens — rotation with a short reuse grace window.
      *
-     * WHY THIS EXISTS:
-     * Multiple tabs (or a page reload racing the 15-minute access-token
-     * expiry) can fire concurrent refresh calls carrying the SAME refresh
-     * cookie. Hard-deleting the session on first use made the losing tab's
-     * refresh return 401, which the frontend treated as a revoked session.
-     *
-     * AUTH_REFRESH_GRACE_SECONDS is ON unless set to 0/false:
-     * - First use: atomically mark rotated, shorten TTL, issue a new pair.
-     * - Reuse WITHIN the window: benign multi-tab/script race → issue fresh
-     *   tokens without rotating again.
-     * - Reuse AFTER the window: reject the stale token, but leave the
-     *   successor session alive so another tab that already rotated is
-     *   not signed out. Logout still revokes the family.
-     * - Grace 0: restore the old rotate-once behaviour (reuse is rejected).
+     * Each login creates its own session family, so one browser signing in
+     * does not revoke another browser that is already signed in as the same
+     * user. AUTH_REFRESH_GRACE_SECONDS is ON unless set to 0/false:
+     * - First use: atomically mark rotated and issue a new pair. The rotated
+     *   row keeps its original expiry so a later replay can still be matched.
+     * - Reuse WITHIN the window: concurrent tabs/scripts → issue fresh tokens.
+     * - Reuse AFTER the window: revoke this login family only.
+     * - Grace 0: rotate-once; reuse is rejected.
      */
     async refreshTokens(refreshToken: string) {
         const graceMs = refreshGraceMs();
@@ -512,10 +506,7 @@ class AuthService {
             if (!session) {
                 throw new ApiError(401, 'Invalid refresh token');
             }
-            const user = await User.findById(payload.sub);
-            if (!user) {
-                throw new ApiError(401, 'User not found');
-            }
+            const user = await this.requireRefreshUser(payload.sub);
             const deleted = await Session.deleteOne({ _id: session._id, refreshTokenHash, rotatedAt: { $exists: false } });
             if (!deleted.deletedCount) {
                 throw new ApiError(401, 'Invalid refresh token');
@@ -535,38 +526,31 @@ class AuthService {
             {
                 $set: {
                     rotatedAt: now,
-                    expiresAt: new Date(now.getTime() + graceMs + 10 * 1000),
                 },
             },
             { new: false }
         );
 
         if (claimed) {
-            const user = await User.findById(payload.sub);
-            if (!user) {
-                throw new ApiError(401, 'User not found');
-            }
+            const user = await this.requireRefreshUser(payload.sub);
             return await this.generateAuthTokens(user, claimed.familyId || claimed._id as mongoose.Types.ObjectId);
         }
 
-        const session = await Session.findOne({ refreshTokenHash, userId: payload.sub, revokedAt: { $exists: false }, expiresAt: { $gt: new Date() } });
-        if (!session) {
+        const session = await Session.findOne({ refreshTokenHash, userId: payload.sub });
+        if (!session || session.revokedAt || session.expiresAt <= now) {
             throw new ApiError(401, 'Invalid refresh token');
         }
 
-        const user = await User.findById(payload.sub);
-        if (!user) {
-            throw new ApiError(401, 'User not found');
-        }
+        const user = await this.requireRefreshUser(payload.sub);
 
         if (session.rotatedAt) {
             const sinceRotation = Date.now() - session.rotatedAt.getTime();
 
             if (sinceRotation > graceMs) {
-                // A stale tab can replay the previous cookie after the grace
-                // window, especially on the second 15-minute access-token
-                // cycle. Reject that replay, but keep the successor session
-                // so the tab that already rotated stays signed in.
+                await this.revokeSessionFamily(
+                    session.userId,
+                    (session.familyId || session._id) as mongoose.Types.ObjectId,
+                );
                 throw new ApiError(401, 'Invalid refresh token');
             }
 
@@ -579,12 +563,17 @@ class AuthService {
     }
 
     /**
-     * Logout
+     * Logout ends this login family only. Other device sessions for the
+     * same user stay signed in.
      */
     async logout(refreshToken: string) {
         const refreshTokenHash = this.hashToken(refreshToken);
         const session = await Session.findOne({ refreshTokenHash });
-        if (session) await Session.updateMany({ $or: [{ _id: session._id }, { familyId: session.familyId || session._id }] }, { $set: { revokedAt: new Date(), expiresAt: new Date(Date.now() + 7 * 86400000) } });
+        if (!session) return;
+        await this.revokeSessionFamily(
+            session.userId,
+            (session.familyId || session._id) as mongoose.Types.ObjectId,
+        );
     }
 
     /**
@@ -825,6 +814,34 @@ class AuthService {
         await Session.deleteMany({
             userId,
             $or: [{ familyId: { $in: drop } }, { _id: { $in: drop } }],
+        });
+    }
+
+    private async requireRefreshUser(userId: string) {
+        const user = await User.findById(userId);
+        if (!user) {
+            throw new ApiError(401, 'User not found');
+        }
+        if (user.isActive === false) {
+            throw new ApiError(403, 'Your account has been suspended. Contact your administrator for help.');
+        }
+        return user;
+    }
+
+    private async revokeSessionFamily(
+        userId: mongoose.Types.ObjectId | string | undefined,
+        familyId: mongoose.Types.ObjectId,
+    ) {
+        const filter: Record<string, unknown> = {
+            $or: [{ _id: familyId }, { familyId }],
+            revokedAt: { $exists: false },
+        };
+        if (userId) filter.userId = userId;
+        await Session.updateMany(filter, {
+            $set: {
+                revokedAt: new Date(),
+                expiresAt: new Date(Date.now() + 7 * 86400000),
+            },
         });
     }
 

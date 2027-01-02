@@ -113,7 +113,15 @@ jest.mock('../../src/models/Session.model', () => ({
       return { deletedCount };
     }),
     exists: jest.fn(async (query: Record<string, any>) => sessions.some((doc) => matches(doc, query))),
-    updateMany: jest.fn(async () => ({ modifiedCount: 0 })),
+    updateMany: jest.fn(async (query: Record<string, any>, update: Record<string, any>) => {
+      let modifiedCount = 0;
+      for (const doc of sessions) {
+        if (!matches(doc, query)) continue;
+        Object.assign(doc, update.$set || {});
+        modifiedCount += 1;
+      }
+      return { modifiedCount };
+    }),
   },
 }));
 
@@ -220,7 +228,7 @@ describe('refresh token grace window', () => {
     }));
   });
 
-  it('rejects reuse of the old token after the grace window and ends the session', async () => {
+  it('rejects reuse of the old token after the grace window and revokes that login family', async () => {
     process.env.AUTH_REFRESH_GRACE_SECONDS = '30';
     const user = makeUser();
     const { refreshToken } = await seedSession(user);
@@ -234,14 +242,14 @@ describe('refresh token grace window', () => {
       statusCode: 401,
       message: 'Invalid refresh token',
     });
-    await expect(authService.refreshTokens(rotated.refreshToken)).resolves.toEqual(expect.objectContaining({
-      accessToken: expect.any(String),
-      refreshToken: expect.any(String),
-    }));
-    expect(sessions.some((session) => !session.rotatedAt && session.expiresAt.getTime() > Date.now())).toBe(true);
+    await expect(authService.refreshTokens(rotated.refreshToken)).rejects.toMatchObject({
+      statusCode: 401,
+      message: 'Invalid refresh token',
+    });
+    expect(sessions.every((session) => Boolean(session.revokedAt))).toBe(true);
   });
 
-  it('lets two tabs refresh about 30 minutes in without signing the session out', async () => {
+  it('lets two tabs refresh the current token together after an earlier rotation', async () => {
     const user = makeUser();
     const { refreshToken } = await seedSession(user);
 
@@ -249,12 +257,6 @@ describe('refresh token grace window', () => {
     const firstSession = sessions.find((session) => session.refreshTokenHash === hashToken(refreshToken));
     expect(firstSession?.rotatedAt).toBeTruthy();
     firstSession!.rotatedAt = new Date(Date.now() - 15 * 60 * 1000);
-    firstSession!.expiresAt = new Date(Date.now() - 1000);
-
-    await expect(authService.refreshTokens(refreshToken)).rejects.toMatchObject({
-      statusCode: 401,
-      message: 'Invalid refresh token',
-    });
 
     const [tabA, tabB] = await Promise.all([
       authService.refreshTokens(firstCycle.refreshToken),

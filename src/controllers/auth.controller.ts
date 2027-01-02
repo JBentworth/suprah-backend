@@ -99,6 +99,7 @@ export async function sendPersistentLogin(
         new ApiResponse(status, {
             user: result.user,
             accessToken: result.accessToken,
+            refreshToken: result.refreshToken,
             ...crm,
         }, message),
     );

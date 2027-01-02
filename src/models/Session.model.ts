@@ -15,8 +15,11 @@ export interface ISession extends Document {
      * Set the first time this refresh token is used (rotated).
      * While `Date.now() - rotatedAt` is within AUTH_REFRESH_GRACE_SECONDS
      * (default 60, 0 disables), concurrent reuse is treated as benign and
-     * fresh tokens are issued. Outside the window, the stale token is
-     * rejected and the successor session stays valid.
+     * fresh tokens are issued. Outside the window, reuse is treated as
+     * theft of this login family: the family is revoked and other device
+     * sessions for the same user stay valid. The rotated row keeps its
+     * original expiresAt so reuse can still be detected after the grace
+     * window.
      */
     rotatedAt?: Date;
     /**
